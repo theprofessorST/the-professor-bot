@@ -14,6 +14,7 @@ from telegram import (
     InlineKeyboardMarkup,
     Poll,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -36,6 +37,20 @@ HISTORY_FILE = "user_history.json"
 # ==============================================================================================
 
 
+def utf16_trim(text: str, max_units: int) -> str:
+    """Telegram की UTF-16 code units सीमा के अनुसार सुरक्षित रूप से टेक्स्ट ट्रिम करता है"""
+    text = str(text or "").strip()
+    total = 0
+    out = []
+    for ch in text:
+        units = 2 if ord(ch) > 0xFFFF else 1
+        if total + units > max_units:
+            return "".join(out).rstrip() + "..."
+        out.append(ch)
+        total += units
+    return "".join(out)
+
+
 def load_json_bank(filepath: str, default_cat: str, default_sub: str):
     if not os.path.exists(filepath):
         print(f"⚠️ फ़ाइल नहीं मिली: {filepath}")
@@ -47,13 +62,17 @@ def load_json_bank(filepath: str, default_cat: str, default_sub: str):
         opts = q.get("options", [])
         if len(opts) != 4:
             continue
+        safe_opts = [utf16_trim(o, 95) for o in opts]
+        if any(not o for o in safe_opts):
+            continue
         ans = int(q.get("answer", q.get("correct_id", 0)))
         if ans not in (0, 1, 2, 3):
             continue
         q["category"] = default_cat
         q["subject"] = q.get("subject") or default_sub
+        q["options"] = safe_opts
         q["answer"] = ans
-        q["explanation"] = str(q.get("explanation", ""))[:195]
+        q["explanation"] = utf16_trim(q.get("explanation", ""), 190)
         cleaned.append(q)
     return cleaned
 
@@ -118,7 +137,7 @@ def record_exam_attempt(user_id: int, name: str, exam_type: str, correct: int, w
     }
     uid_key = str(user_id)
     USER_HISTORY.setdefault(uid_key, []).append(entry)
-    USER_HISTORY[uid_key] = USER_HISTORY[uid_key][-25:]  # प्रति छात्र अंतिम 25 रिकॉर्ड सुरक्षित रखें
+    USER_HISTORY[uid_key] = USER_HISTORY[uid_key][-25:]
     save_local_history()
 
 
@@ -139,7 +158,32 @@ def format_poll_question(q: dict, prefix: str = "") -> str:
     if not raw.startswith("["):
         raw = f"[{subj}] {raw}"
     full = f"{prefix}{raw}" if prefix else raw
-    return full[:297] + "..." if len(full) > 300 else full
+    return utf16_trim(full, 285)
+
+
+async def safe_send_poll(bot, chat_id: int, pool: list, q: dict, prefix: str = "", open_period: int = None, reply_markup=None):
+    """लंबाई या फॉर्मेट एरर होने पर स्वतः दूसरे सवाल से री-ट्राय करता है ताकि बॉट क्रैश न हो"""
+    candidates = [q] + (random.sample(pool, min(4, len(pool))) if pool else [])
+    for cand in candidates:
+        try:
+            kwargs = {
+                "chat_id": chat_id,
+                "question": format_poll_question(cand, prefix=prefix),
+                "options": [utf16_trim(o, 95) for o in cand["options"]],
+                "type": Poll.QUIZ,
+                "correct_option_id": cand["answer"],
+                "explanation": utf16_trim(cand.get("explanation", ""), 190) or None,
+                "is_anonymous": False,
+                "reply_markup": reply_markup,
+            }
+            if open_period:
+                kwargs["open_period"] = open_period
+            sent = await bot.send_poll(**kwargs)
+            return sent, cand
+        except BadRequest as e:
+            print(f"⚠️ Poll Skipped ({e}): {cand.get('question', '')[:60]}")
+            continue
+    return None, q
 
 
 def build_sunday_100_paper():
@@ -272,21 +316,20 @@ async def cmd_random_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
     btns = InlineKeyboardMarkup(
         [[InlineKeyboardButton("➡️ अगला मिक्स सवाल (Next MCQ)", callback_data="rand_next")]]
     )
-    sent = await update.message.reply_poll(
-        question=format_poll_question(q),
-        options=q["options"],
-        type=Poll.QUIZ,
-        correct_option_id=q["answer"],
-        explanation=q["explanation"],
-        is_anonymous=False,
+    sent, used_q = await safe_send_poll(
+        context.bot,
+        update.effective_chat.id,
+        ALL_QUESTIONS,
+        q,
         reply_markup=btns,
     )
-    ACTIVE_POLLS[sent.poll.id] = {
-        "correct_id": q["answer"],
-        "chat_id": update.effective_chat.id,
-        "mode": "random",
-        "sent_at": time.time(),
-    }
+    if sent:
+        ACTIVE_POLLS[sent.poll.id] = {
+            "correct_id": used_q["answer"],
+            "chat_id": update.effective_chat.id,
+            "mode": "random",
+            "sent_at": time.time(),
+        }
 
 
 async def cmd_mock(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -310,7 +353,6 @@ async def show_leaderboard(update: Update):
         await update.message.reply_text("🏆 अभी लीडरबोर्ड खाली है। पहले क्विज़ या मॉक टेस्ट हल करें!")
         return
 
-    # रैंकिंग आधार: Net Score (अधिकतम ऊपर), टाई होने पर कम समय ऊपर
     def rank_key(u):
         net = u["correct"] - 0.25 * u.get("wrong", 0)
         tm = u.get("time_sec", 999999.0)
@@ -483,7 +525,6 @@ async def send_subject_question(chat_id: int, user_id: int, user_name: str, cat:
         await context.bot.send_message(chat_id=chat_id, text="इस विषय में अभी प्रश्न उपलब्ध नहीं हैं।")
         return
 
-    # सेशन शुरू करें या जारी रखें
     sess = SUBJECT_SESSIONS.get(user_id)
     if not sess or sess["subject"] != subject:
         SUBJECT_SESSIONS[user_id] = {
@@ -509,23 +550,22 @@ async def send_subject_question(chat_id: int, user_id: int, user_name: str, cat:
         ]
     )
 
-    sent_poll = await context.bot.send_poll(
-        chat_id=chat_id,
-        question=format_poll_question(q, prefix=f"Q{q_num} "),
-        options=q["options"],
-        type=Poll.QUIZ,
-        correct_option_id=q["answer"],
-        explanation=q["explanation"],
-        is_anonymous=False,
+    sent_poll, used_q = await safe_send_poll(
+        context.bot,
+        chat_id,
+        pool,
+        q,
+        prefix=f"Q{q_num} ",
         reply_markup=controls,
     )
-    ACTIVE_POLLS[sent_poll.poll.id] = {
-        "correct_id": q["answer"],
-        "chat_id": chat_id,
-        "user_id": user_id,
-        "mode": "subject",
-        "sent_at": time.time(),
-    }
+    if sent_poll:
+        ACTIVE_POLLS[sent_poll.poll.id] = {
+            "correct_id": used_q["answer"],
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "mode": "subject",
+            "sent_at": time.time(),
+        }
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -562,21 +602,20 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         btns = InlineKeyboardMarkup(
             [[InlineKeyboardButton("➡️ अगला मिक्स सवाल (Next MCQ)", callback_data="rand_next")]]
         )
-        sent = await query.message.reply_poll(
-            question=format_poll_question(q),
-            options=q["options"],
-            type=Poll.QUIZ,
-            correct_option_id=q["answer"],
-            explanation=q["explanation"],
-            is_anonymous=False,
+        sent, used_q = await safe_send_poll(
+            context.bot,
+            chat_id,
+            ALL_QUESTIONS,
+            q,
             reply_markup=btns,
         )
-        ACTIVE_POLLS[sent.poll.id] = {
-            "correct_id": q["answer"],
-            "chat_id": chat_id,
-            "mode": "random",
-            "sent_at": time.time(),
-        }
+        if sent:
+            ACTIVE_POLLS[sent.poll.id] = {
+                "correct_id": used_q["answer"],
+                "chat_id": chat_id,
+                "mode": "random",
+                "sent_at": time.time(),
+            }
 
     elif data == "term_subject":
         sess = SUBJECT_SESSIONS.pop(user.id, None)
@@ -631,7 +670,7 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
     LIVE_TESTS[chat_id] = {"scores": {}, "active": True, "stop_flag": False, "mode": exam_label}
 
     stop_markup = None
-    if chat_id > 0:  # प्राइवेट DM में छात्र बीच में एग्जाम टर्मिनेट कर सके
+    if chat_id > 0:
         stop_markup = InlineKeyboardMarkup(
             [[InlineKeyboardButton("🛑 Terminate Exam & Get Score", callback_data="stop_live_dm")]]
         )
@@ -654,24 +693,24 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
         if LIVE_TESTS.get(chat_id, {}).get("stop_flag"):
             break
 
-        sent_poll = await context.bot.send_poll(
-            chat_id=chat_id,
-            question=format_poll_question(q, prefix=f"Q{idx}/{len(test_qs)} "),
-            options=q["options"],
-            type=Poll.QUIZ,
-            correct_option_id=q["answer"],
-            explanation=q["explanation"],
+        sent_poll, used_q = await safe_send_poll(
+            context.bot,
+            chat_id,
+            ALL_QUESTIONS,
+            q,
+            prefix=f"Q{idx}/{len(test_qs)} ",
             open_period=wait_sec,
-            is_anonymous=False,
         )
+        if not sent_poll:
+            continue
+
         ACTIVE_POLLS[sent_poll.poll.id] = {
-            "correct_id": q["answer"],
+            "correct_id": used_q["answer"],
             "chat_id": chat_id,
             "mode": "live",
             "sent_at": time.time(),
         }
 
-        # हर 1 सेकंड चेक करें कि यूज़र ने Terminate तो नहीं दबाया
         for _ in range(wait_sec + 2):
             if LIVE_TESTS.get(chat_id, {}).get("stop_flag"):
                 break
@@ -688,7 +727,6 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
         )
         return
 
-    # सभी प्रतिभागियों की हिस्ट्री सेव करें
     for uid, u in scores.items():
         tot = u["correct"] + u["wrong"]
         record_exam_attempt(uid, u["name"], exam_label, u["correct"], u["wrong"], tot, u["time_sec"])
@@ -725,10 +763,8 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
     add_c = 1 if is_correct else 0
     add_w = 0 if is_correct else 1
 
-    # मास्टर लीडरबोर्ड और Google Sheet अपडेट करें
     asyncio.create_task(sync_update_user(user.id, user.first_name, add_c, add_w, elapsed))
 
-    # Subject-wise सेशन ट्रैक करें (Terminate रिपोर्ट के लिए)
     if poll_info.get("mode") == "subject" and user.id in SUBJECT_SESSIONS:
         sess = SUBJECT_SESSIONS[user.id]
         sess["correct"] += add_c
@@ -736,7 +772,6 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
         sess["total"] += 1
         sess["time_sec"] += elapsed
 
-    # Live / Sunday Exam स्कोरकार्ड ट्रैक करें
     chat_id = poll_info["chat_id"]
     if poll_info.get("mode") == "live" and LIVE_TESTS.get(chat_id, {}).get("active"):
         LIVE_TESTS[chat_id]["scores"].setdefault(
@@ -833,7 +868,6 @@ async def scheduled_daily_9pm(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def scheduled_sunday_8pm(context: ContextTypes.DEFAULT_TYPE):
-    # केवल रविवार (weekday == 6) को रात 8:00 PM पर 100 सवालों का Grand Exam चलाएं
     if datetime.datetime.now(IST).weekday() == 6:
         if GROUP_CHAT_ID != 0 and not LIVE_TESTS.get(GROUP_CHAT_ID, {}).get("active"):
             asyncio.create_task(run_live_test(GROUP_CHAT_ID, context, mode="sunday"))
@@ -871,12 +905,10 @@ async def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu))
 
     if app.job_queue and GROUP_CHAT_ID != 0:
-        # रोज़ रात 9:00 PM IST पर 15 प्रश्नों का Live Test
         app.job_queue.run_daily(
             scheduled_daily_9pm,
             time=datetime.time(hour=21, minute=0, tzinfo=IST),
         )
-        # हर रविवार रात 8:00 PM IST पर 100 प्रश्नों का Sunday Grand Exam
         app.job_queue.run_daily(
             scheduled_sunday_8pm,
             time=datetime.time(hour=20, minute=0, tzinfo=IST),
