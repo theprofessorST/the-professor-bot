@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import random
@@ -42,6 +43,8 @@ PORT = int(os.getenv("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
 HISTORY_FILE = "user_history.json"
 # ==============================================================================================
+
+LEADING_SUBJ_TAG_RE = re.compile(r"^(?:\[[^\]]{1,65}\]\s*)+")
 
 
 def utf16_trim(text: str, max_units: int) -> str:
@@ -276,10 +279,11 @@ def fmt_duration(seconds: float) -> str:
 
 
 def format_poll_question(q: dict, prefix: str = "") -> str:
-    raw = q["question"].strip()
-    subj = q.get("subject", "General")
-    if not raw.startswith("["):
-        raw = f"[{subj}] {raw}"
+    """सवाल से [Subject] और 📌 एग्जाम टैग हटाकर बिल्कुल साफ़ प्रश्न भेजता है"""
+    raw = str(q.get("question", "")).strip()
+    raw = LEADING_SUBJ_TAG_RE.sub("", raw).strip()
+    if "📌" in raw:
+        raw = raw.split("📌", 1)[0].strip()
     full = f"{prefix}{raw}" if prefix else raw
     return utf16_trim(full, 285)
 
@@ -584,7 +588,6 @@ async def cmd_sunday(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reject_non_admin_group(update, context)
         return
 
-    # DM में 100 प्रश्नों का Grand Exam केवल VIP मेंबर्स के लिए (ग्रुप में रविवार रात 8 PM सभी के लिए फ्री)
     if update.effective_chat.type == "private" and not is_vip_user(update.effective_user.id):
         await send_vip_pitch(
             context.bot,
@@ -989,7 +992,7 @@ async def send_subject_question(chat_id: int, chat_type: str, user_id: int, user
         chat_id,
         pool,
         q,
-        prefix=f"Q{q_num} ",
+        prefix=f"Q{q_num}. ",
         reply_markup=controls,
     )
     if sent_poll:
@@ -1179,7 +1182,7 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
             chat_id,
             ALL_QUESTIONS,
             q,
-            prefix=f"Q{idx}/{len(test_qs)} ",
+            prefix=f"Q{idx}/{len(test_qs)}. ",
             open_period=wait_sec,
         )
         if not sent_poll:
