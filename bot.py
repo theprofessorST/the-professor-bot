@@ -4,6 +4,7 @@ import time
 import random
 import asyncio
 import datetime
+from urllib.parse import quote
 import pytz
 import aiohttp
 from aiohttp import web
@@ -31,10 +32,11 @@ SHEET_URL = os.getenv("SHEET_WEBAPP_URL", "YOUR_GOOGLE_APPS_SCRIPT_URL")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID", "0"))
 NETLIFY_PREDICTOR_URL = os.getenv("PREDICTOR_URL", "https://your-upsssc-predictor.netlify.app")
-UPI_ID = os.getenv("UPI_ID", "")  # Render Environment Variable में अपना UPI ID डालें (वैकल्पिक)
+UPI_ID = os.getenv("UPI_ID", "theprofessorst@ybl")
 ADMIN_USERNAME = "@theprofessorST"
 FREE_DAILY_LIMIT = 30
 VIP_PLAN_PRICE = "₹119"
+VIP_PLAN_AMOUNT = 119
 VIP_PLAN_DAYS = 90
 PORT = int(os.getenv("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
@@ -160,22 +162,22 @@ def consume_quota(user_id: int, amount: int = 1):
 
 
 def build_vip_pitch(user_id: int, custom_header: str = None):
-    upi_line = f"💳 *UPI ID:* `{UPI_ID}`\n" if UPI_ID else f"💳 *UPI / QR पाने के लिए संपर्क करें:* {ADMIN_USERNAME}\n"
     header = custom_header or "💎 *The Professor — UPSSSC JE VIP PASS*"
     text = (
         f"{header}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔥 *प्लान:* मात्र *{VIP_PLAN_PRICE} में पूरे 3 महीने (90 दिन)*\n\n"
-        f"✅ *VIP में आपको क्या मिलेगा:*\n"
+        f"🔥 *प्लान:* मात्र *{VIP_PLAN_PRICE} में पूरे 3 महीने ({VIP_PLAN_DAYS} दिन)*\n\n"
+        f"✅ *VIP में क्या मिलेगा:*\n"
         f"• DM में *अनलिमिटेड* Subject-wise और Random MCQ\n"
         f"• *अनलिमिटेड* Quick Mock Tests (15Q)\n"
-        f"• कभी भी *100 प्रश्नों का पूरा UPSSSC JE Grand Paper* (65 Civil + 20 UP GS + 15 Computer)\n"
+        f"• कभी भी *100 प्रश्नों का पूरा UPSSSC JE Grand Paper*\n"
         f"• पूरी *Improvement History* और स्पीड एनालिसिस\n\n"
-        f"📌 *कैसे एक्टिवेट करें:*\n"
-        f"{upi_line}"
-        f"1️⃣ {VIP_PLAN_PRICE} का पेमेंट करें।\n"
-        f"2️⃣ नीचे *✅ पेमेंट स्क्रीनशॉट भेजें* दबाकर यहीं स्क्रीनशॉट भेजें (या सीधे {ADMIN_USERNAME} पर भेजें)।\n"
-        f"3️⃣ आपकी User ID: `{user_id}` — कुछ ही मिनटों में VIP चालू हो जाएगा!"
+        f"💳 *सीधा UPI पेमेंट करें:*\n"
+        f"• UPI ID: `{UPI_ID}` _(टैप करके कॉपी करें)_\n"
+        f"• या ऊपर दिया गया *QR कोड स्कैन करें* ({VIP_PLAN_PRICE} अपने आप भर जाएगा)\n\n"
+        f"📌 *पेमेंट के बाद:*\n"
+        f"नीचे *✅ पेमेंट स्क्रीनशॉट भेजें* दबाकर यहीं स्क्रीनशॉट भेजें (या {ADMIN_USERNAME} पर भेजें)।\n"
+        f"🆔 आपकी User ID: `{user_id}`"
     )
     markup = InlineKeyboardMarkup(
         [
@@ -184,6 +186,28 @@ def build_vip_pitch(user_id: int, custom_header: str = None):
         ]
     )
     return text, markup
+
+
+async def send_vip_pitch(bot, chat_id: int, user_id: int, custom_header: str = None):
+    """₹119 का प्री-फिल्ड UPI QR कोड और UPI ID भेजता है (एरर होने पर टेक्स्ट फॉलबैक)"""
+    text, markup = build_vip_pitch(user_id, custom_header=custom_header)
+    upi_uri = f"upi://pay?pa={UPI_ID}&pn=The%20Professor%20JE&am={VIP_PLAN_AMOUNT}&cu=INR&tn=VIP_{user_id}"
+    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&margin=15&data={quote(upi_uri, safe='')}"
+    try:
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=qr_url,
+            caption=text,
+            reply_markup=markup,
+            parse_mode="Markdown",
+        )
+    except Exception:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=markup,
+            parse_mode="Markdown",
+        )
 
 
 # -------------------- GROUP ADMIN CHECK --------------------
@@ -445,8 +469,7 @@ async def cmd_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     rem = get_remaining_quota(user.id)
     header = f"💎 *UPSSSC JE VIP PASS* _(आज शेष फ्री सवाल: {rem}/{FREE_DAILY_LIMIT})_"
-    text, markup = build_vip_pitch(user.id, custom_header=header)
-    await update.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
+    await send_vip_pitch(context.bot, update.effective_chat.id, user.id, custom_header=header)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -458,7 +481,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/quiz` या `/daily` — तुरंत मिक्स क्विज़ प्रश्न\n"
         "• `/mock` — 15 प्रश्नों का तेज़ Live Mock Test\n"
         "• `/sunday` — 100 प्रश्नों का पूरा UPSSSC JE पेपर (DM में VIP)\n"
-        "• `/vip` — VIP प्लान की जानकारी और अपना स्टेटस देखें\n"
+        "• `/vip` — VIP प्लान की जानकारी और UPI QR कोड देखें\n"
         "• `/stop` — चलता हुआ टेस्ट बंद करें (ग्रुप में केवल Admin)\n"
         "• `/leaderboard` — Toppers रैंकिंग\n"
         "• `/score` या `/history` — आपका स्कोर व सुधार रिपोर्ट\n"
@@ -474,11 +497,12 @@ async def cmd_subject(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if update.effective_chat.type == "private" and get_remaining_quota(update.effective_user.id) <= 0:
-        text, markup = build_vip_pitch(
+        await send_vip_pitch(
+            context.bot,
+            update.effective_chat.id,
             update.effective_user.id,
             custom_header=f"⏳ *आज के {FREE_DAILY_LIMIT} फ्री सवाल पूरे हो गए!*",
         )
-        await update.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
         return
 
     buttons = [
@@ -501,11 +525,12 @@ async def cmd_random_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if update.effective_chat.type == "private":
         if get_remaining_quota(update.effective_user.id) <= 0:
-            text, markup = build_vip_pitch(
+            await send_vip_pitch(
+                context.bot,
+                update.effective_chat.id,
                 update.effective_user.id,
                 custom_header=f"⏳ *आज के {FREE_DAILY_LIMIT} फ्री सवाल पूरे हो गए!*",
             )
-            await update.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
             return
         consume_quota(update.effective_user.id, 1)
 
@@ -538,11 +563,12 @@ async def cmd_mock(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if update.effective_chat.type == "private" and get_remaining_quota(update.effective_user.id) <= 0:
-        text, markup = build_vip_pitch(
+        await send_vip_pitch(
+            context.bot,
+            update.effective_chat.id,
             update.effective_user.id,
             custom_header=f"⏳ *आज के {FREE_DAILY_LIMIT} फ्री सवाल पूरे हो गए!*",
         )
-        await update.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
         return
 
     chat_id = update.effective_chat.id
@@ -560,11 +586,12 @@ async def cmd_sunday(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # DM में 100 प्रश्नों का Grand Exam केवल VIP मेंबर्स के लिए (ग्रुप में रविवार रात 8 PM सभी के लिए फ्री)
     if update.effective_chat.type == "private" and not is_vip_user(update.effective_user.id):
-        text, markup = build_vip_pitch(
+        await send_vip_pitch(
+            context.bot,
+            update.effective_chat.id,
             update.effective_user.id,
             custom_header="🔒 *DM में 100 प्रश्नों का Grand Exam केवल VIP मेंबर्स के लिए है!*\n_(ग्रुप में हर रविवार रात 8:00 PM पर यह सभी के लिए फ्री चलता है)_",
         )
-        await update.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
         return
 
     chat_id = update.effective_chat.id
@@ -912,11 +939,12 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def send_subject_question(chat_id: int, chat_type: str, user_id: int, user_name: str, cat: str, subject: str, context: ContextTypes.DEFAULT_TYPE):
     if chat_type == "private":
         if get_remaining_quota(user_id) <= 0:
-            text, markup = build_vip_pitch(
+            await send_vip_pitch(
+                context.bot,
+                chat_id,
                 user_id,
                 custom_header=f"⏳ *आज के {FREE_DAILY_LIMIT} फ्री सवाल पूरे हो गए!*",
             )
-            await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup, parse_mode="Markdown")
             return
         consume_quota(user_id, 1)
 
@@ -1023,11 +1051,12 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "rand_next":
         if chat.type == "private":
             if get_remaining_quota(user.id) <= 0:
-                text, markup = build_vip_pitch(
+                await send_vip_pitch(
+                    context.bot,
+                    chat_id,
                     user.id,
                     custom_header=f"⏳ *आज के {FREE_DAILY_LIMIT} फ्री सवाल पूरे हो गए!*",
                 )
-                await query.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
                 return
             consume_quota(user.id, 1)
 
@@ -1200,11 +1229,12 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
         await context.bot.send_message(chat_id=chat_id, text="\n".join(res_lines), parse_mode="Markdown")
 
     if hit_free_limit or (is_private_dm and not is_vip_user(chat_id) and get_remaining_quota(chat_id) <= 0):
-        text, markup = build_vip_pitch(
+        await send_vip_pitch(
+            context.bot,
+            chat_id,
             chat_id,
             custom_header=f"⏳ *आज के {FREE_DAILY_LIMIT} फ्री सवाल पूरे हो गए!*",
         )
-        await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup, parse_mode="Markdown")
 
 
 async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
