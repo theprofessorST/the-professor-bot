@@ -60,13 +60,13 @@ def load_json_bank(filepath: str, default_cat: str, default_sub: str):
     cleaned = []
     for q in items:
         opts = q.get("options", [])
-        if len(opts) != 4:
+        if len(opts) not in (4, 5):
             continue
         safe_opts = [utf16_trim(o, 95) for o in opts]
         if any(not o for o in safe_opts):
             continue
         ans = int(q.get("answer", q.get("correct_id", 0)))
-        if ans not in (0, 1, 2, 3):
+        if ans < 0 or ans >= len(safe_opts):
             continue
         q["category"] = default_cat
         q["subject"] = q.get("subject") or default_sub
@@ -110,6 +110,32 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+
+
+# -------------------- GROUP ADMIN CHECK --------------------
+async def is_chat_admin(chat_id: int, chat_type: str, user_id: int, context: ContextTypes.DEFAULT_TYPE, sender_chat=None) -> bool:
+    """DM में सबको अनुमति; ग्रुप में केवल Group Admins और Bot Admin को अनुमति"""
+    if chat_type == "private":
+        return True
+    if ADMIN_ID != 0 and user_id == ADMIN_ID:
+        return True
+    if sender_chat and sender_chat.id == chat_id:
+        return True
+    if user_id == 1087968824:  # Anonymous Group Admin
+        return True
+    try:
+        member = await context.bot.get_chat_member(chat_id, user_id)
+        return member.status in ("administrator", "creator")
+    except Exception:
+        return False
+
+
+async def reject_non_admin_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    bot_user = context.bot.username or "TheProfessorBot"
+    await update.message.reply_text(
+        f"⛔ ग्रुप में क्विज़ केवल Group Admins शुरू कर सकते हैं।\n"
+        f"अपनी अनलिमिटेड प्रैक्टिस के लिए मुझे DM करें 👉 @{bot_user}"
+    )
 
 
 def save_local_history():
@@ -262,8 +288,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "👋 *The Professor — UPSSSC JE Platform* सक्रिय है!\n\n"
             "• रोज़ रात *9:00 PM* पर Daily Live Quiz\n"
-            "• हर *रविवार रात 8:00 PM* पर *100 प्रश्नों का Sunday Grand Exam* (65 Civil + 20 UP GS + 15 Computer)\n"
-            "• Subject-wise टेस्ट, Terminate विकल्प और Improvement रिकॉर्ड के लिए मुझे DM करें।",
+            "• हर *रविवार रात 8:00 PM* पर *100 प्रश्नों का Sunday Grand Exam*\n"
+            "• ग्रुप में केवल *Admin* `/mock`, `/sunday`, `/subject`, `/quiz` चालू कर सकते हैं और `/stop` से बंद कर सकते हैं।\n"
+            "• अपनी पर्सनल प्रैक्टिस और Improvement रिकॉर्ड के लिए मुझे DM करें।",
             parse_mode="Markdown",
         )
         return
@@ -289,18 +316,24 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/quiz` या `/daily` — तुरंत मिक्स क्विज़ प्रश्न\n"
         "• `/mock` — 15 प्रश्नों का तेज़ Live Mock Test\n"
         "• `/sunday` — 100 प्रश्नों का पूरा UPSSSC JE पेपर (65+20+15)\n"
+        "• `/stop` — चलता हुआ टेस्ट तुरंत बंद करें (ग्रुप में केवल Admin)\n"
         "• `/leaderboard` — Toppers रैंकिंग (सही, गलत और समय सहित)\n"
         "• `/score` या `/history` — आपका स्कोर व पिछली परीक्षाओं में सुधार\n"
         "• `/help` — सभी कमांड्स की सूची"
     )
-    await update.message.reply_text(msg, reply_markup=MAIN_KEYBOARD, parse_mode="Markdown")
+    await update.message.reply_text(msg, reply_markup=MAIN_KEYBOARD if update.effective_chat.type == "private" else None, parse_mode="Markdown")
 
 
 async def cmd_subject(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sender_chat = update.effective_message.sender_chat if update.effective_message else None
+    if not await is_chat_admin(update.effective_chat.id, update.effective_chat.type, update.effective_user.id, context, sender_chat):
+        await reject_non_admin_group(update, context)
+        return
+
     buttons = [
         [InlineKeyboardButton("🏗️ Civil Engineering (Technical)", callback_data="cat_Civil")],
-        [InlineKeyboardButton("💻 Computer & IT (5,470+ Q)", callback_data="sub_Computer|Computer & IT")],
-        [InlineKeyboardButton("🗺️ UP GS Special (570+ Q)", callback_data="sub_UP GS|UP GS")],
+        [InlineKeyboardButton(f"💻 Computer & IT ({len(COMPUTER_QUESTIONS):,}+ Q)", callback_data="sub_Computer|Computer & IT")],
+        [InlineKeyboardButton(f"🗺️ UP GS Special ({len(UPGS_QUESTIONS):,}+ Q)", callback_data="sub_UP GS|UP GS")],
     ]
     await update.message.reply_text(
         "📂 *अपना विषय / सेक्शन चुनें:*\n_(टेस्ट के दौरान आप कभी भी 🛑 Terminate कर सकते हैं)_",
@@ -310,6 +343,11 @@ async def cmd_subject(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_random_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sender_chat = update.effective_message.sender_chat if update.effective_message else None
+    if not await is_chat_admin(update.effective_chat.id, update.effective_chat.type, update.effective_user.id, context, sender_chat):
+        await reject_non_admin_group(update, context)
+        return
+
     if not ALL_QUESTIONS:
         return
     q = random.choice(ALL_QUESTIONS)
@@ -333,19 +371,67 @@ async def cmd_random_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_mock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sender_chat = update.effective_message.sender_chat if update.effective_message else None
+    if not await is_chat_admin(update.effective_chat.id, update.effective_chat.type, update.effective_user.id, context, sender_chat):
+        await reject_non_admin_group(update, context)
+        return
+
     chat_id = update.effective_chat.id
     if LIVE_TESTS.get(chat_id, {}).get("active"):
-        await update.message.reply_text("⚠️ आपका एक टेस्ट पहले से चल रहा है!")
+        await update.message.reply_text("⚠️ इस चैट में एक टेस्ट पहले से चल रहा है! बंद करने के लिए `/stop` लिखें।", parse_mode="Markdown")
         return
     asyncio.create_task(run_live_test(chat_id, context, mode="mock"))
 
 
 async def cmd_sunday(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sender_chat = update.effective_message.sender_chat if update.effective_message else None
+    if not await is_chat_admin(update.effective_chat.id, update.effective_chat.type, update.effective_user.id, context, sender_chat):
+        await reject_non_admin_group(update, context)
+        return
+
     chat_id = update.effective_chat.id
     if LIVE_TESTS.get(chat_id, {}).get("active"):
-        await update.message.reply_text("⚠️ आपका एक एग्जाम पहले से चल रहा है!")
+        await update.message.reply_text("⚠️ इस चैट में एक एग्जाम पहले से चल रहा है! बंद करने के लिए `/stop` लिखें।", parse_mode="Markdown")
         return
     asyncio.create_task(run_live_test(chat_id, context, mode="sunday"))
+
+
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    sender_chat = update.effective_message.sender_chat if update.effective_message else None
+
+    if not await is_chat_admin(chat.id, chat.type, user.id, context, sender_chat):
+        await update.message.reply_text("⛔ ग्रुप में चलता हुआ टेस्ट केवल Group Admins ही बंद कर सकते हैं।")
+        return
+
+    if LIVE_TESTS.get(chat.id, {}).get("active"):
+        LIVE_TESTS[chat.id]["stop_flag"] = True
+        await update.message.reply_text("🛑 टेस्ट रोका जा रहा है... अभी तक का स्कोरकार्ड तैयार हो रहा है।")
+        return
+
+    if chat.type == "private" and user.id in SUBJECT_SESSIONS:
+        sess = SUBJECT_SESSIONS.pop(user.id)
+        if sess["total"] > 0:
+            c, w, tot = sess["correct"], sess["wrong"], sess["total"]
+            net = round(c - 0.25 * w, 2)
+            acc = round((c / tot) * 100, 1)
+            elapsed = sess["time_sec"] if sess["time_sec"] > 0 else (time.time() - sess["start_ts"])
+            record_exam_attempt(user.id, user.first_name, f"Subject: {sess['subject']}", c, w, tot, elapsed)
+            await update.message.reply_text(
+                f"🛑 *Subject Test Terminated — रिपोर्ट*\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📘 विषय: *{sess['subject']}*\n"
+                f"📝 कुल अटेम्प्ट: *{tot}* | ✅ सही: *{c}* | ❌ गलत: *{w}*\n"
+                f"🏅 Net Score: *{net} / {tot}* (`{acc}%`) | ⏱️ *{fmt_duration(elapsed)}*",
+                reply_markup=MAIN_KEYBOARD,
+                parse_mode="Markdown",
+            )
+            return
+        await update.message.reply_text("🛑 टेस्ट समाप्त कर दिया गया है।", reply_markup=MAIN_KEYBOARD)
+        return
+
+    await update.message.reply_text("ℹ️ इस चैट में अभी कोई लाइव टेस्ट नहीं चल रहा है।")
 
 
 async def show_leaderboard(update: Update):
@@ -570,10 +656,21 @@ async def send_subject_question(chat_id: int, user_id: int, user_name: str, cat:
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data
     user = query.from_user
-    chat_id = query.message.chat_id
+    chat = query.message.chat
+    chat_id = chat.id
+
+    # ग्रुप में केवल Admin ही इनलाइन क्विज़ बटन दबा सकें
+    if chat.type != "private":
+        if not await is_chat_admin(chat_id, chat.type, user.id, context):
+            await query.answer(
+                "⛔ ग्रुप में केवल Admin ही क्विज़ कंट्रोल कर सकते हैं। प्रैक्टिस के लिए बॉट को DM करें!",
+                show_alert=True,
+            )
+            return
+
+    await query.answer()
 
     if data == "cat_Civil":
         subjects = get_civil_subjects()
@@ -644,7 +741,11 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📌 _यह रिकॉर्ड आपकी Improvement History में सेव कर दिया गया है।_"
         )
-        await query.message.reply_text(report, reply_markup=MAIN_KEYBOARD, parse_mode="Markdown")
+        await query.message.reply_text(
+            report,
+            reply_markup=MAIN_KEYBOARD if chat.type == "private" else None,
+            parse_mode="Markdown",
+        )
 
     elif data == "stop_live_dm":
         if chat_id in LIVE_TESTS and LIVE_TESTS[chat_id].get("active"):
@@ -669,11 +770,10 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
 
     LIVE_TESTS[chat_id] = {"scores": {}, "active": True, "stop_flag": False, "mode": exam_label}
 
-    stop_markup = None
-    if chat_id > 0:
-        stop_markup = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🛑 Terminate Exam & Get Score", callback_data="stop_live_dm")]]
-        )
+    stop_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🛑 Terminate Exam & Get Score", callback_data="stop_live_dm")]]
+    )
+    stop_hint = "\n🛑 _रोकने के लिए ऊपर का बटन दबाएं या `/stop` लिखें (ग्रुप में केवल Admin)_"
 
     await context.bot.send_message(
         chat_id=chat_id,
@@ -681,7 +781,7 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
             f"*{title}*\n\n"
             f"{pattern_line}\n"
             f"⏱️ प्रति प्रश्न समय: *{wait_sec} सेकंड*\n"
-            "🎯 मार्किंग: *+1 सही | -0.25 गलत*\n\n"
+            f"🎯 मार्किंग: *+1 सही | -0.25 गलत*{stop_hint}\n\n"
             "पहला प्रश्न 5 सेकंड में आ रहा है..."
         ),
         reply_markup=stop_markup,
@@ -890,6 +990,7 @@ async def main():
     app.add_handler(CommandHandler("daily", cmd_random_quiz))
     app.add_handler(CommandHandler("mock", cmd_mock))
     app.add_handler(CommandHandler("sunday", cmd_sunday))
+    app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("leaderboard", lambda u, c: show_leaderboard(u)))
     app.add_handler(CommandHandler("score", lambda u, c: show_improvement_history(u)))
     app.add_handler(CommandHandler("history", lambda u, c: show_improvement_history(u)))
