@@ -3,6 +3,7 @@ import re
 import json
 import time
 import random
+import hashlib
 import asyncio
 import datetime
 from urllib.parse import quote
@@ -26,6 +27,7 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
+from rank_predictor import show_rank_menu, handle_rp_callback, handle_rp_text
 
 # ================= CONFIGURATION (Render Environment Variables में सेट करें) =================
 TOKEN = os.getenv("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
@@ -42,9 +44,13 @@ VIP_PLAN_DAYS = 90
 PORT = int(os.getenv("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
 HISTORY_FILE = "user_history.json"
+BLOCKED_FILE = "blocked_questions.json"
 # ==============================================================================================
 
 LEADING_SUBJ_TAG_RE = re.compile(r"^(?:\[[^\]]{1,65}\]\s*)+")
+QID_MAP = {}        # {qid: question_dict}
+BLOCKED_QIDS = set()
+REPORTED_QIDS = set()
 
 
 def utf16_trim(text: str, max_units: int) -> str:
@@ -59,6 +65,30 @@ def utf16_trim(text: str, max_units: int) -> str:
         out.append(ch)
         total += units
     return "".join(out)
+
+
+def make_qid(cat: str, q_text: str, first_opt: str) -> str:
+    raw = f"{cat}|{q_text.strip()}|{first_opt.strip()}".encode("utf-8", errors="ignore")
+    return hashlib.md5(raw).hexdigest()[:10]
+
+
+def load_blocked_local():
+    if os.path.exists(BLOCKED_FILE):
+        try:
+            with open(BLOCKED_FILE, "r", encoding="utf-8") as bf:
+                data = json.load(bf)
+                if isinstance(data, list):
+                    BLOCKED_QIDS.update(str(x) for x in data)
+        except Exception:
+            pass
+
+
+def save_blocked_local():
+    try:
+        with open(BLOCKED_FILE, "w", encoding="utf-8") as bf:
+            json.dump(sorted(list(BLOCKED_QIDS)), bf)
+    except Exception as e:
+        print(f"⚠️ Blocked Save Error: {e}")
 
 
 def load_json_bank(filepath: str, default_cat: str, default_sub: str):
@@ -78,19 +108,37 @@ def load_json_bank(filepath: str, default_cat: str, default_sub: str):
         ans = int(q.get("answer", q.get("correct_id", 0)))
         if ans < 0 or ans >= len(safe_opts):
             continue
+        qid = make_qid(default_cat, str(q.get("question", "")), safe_opts[0])
+        if qid in BLOCKED_QIDS:
+            continue
+        q["qid"] = qid
         q["category"] = default_cat
         q["subject"] = q.get("subject") or default_sub
         q["options"] = safe_opts
         q["answer"] = ans
         q["explanation"] = utf16_trim(q.get("explanation", ""), 190)
+        QID_MAP[qid] = q
         cleaned.append(q)
     return cleaned
 
 
+load_blocked_local()
 CIVIL_QUESTIONS = load_json_bank("questions.json", "Civil", "Civil Engineering")
 COMPUTER_QUESTIONS = load_json_bank("computer.json", "Computer", "Computer & IT")
 UPGS_QUESTIONS = load_json_bank("up_gs.json", "UP GS", "UP GS")
 ALL_QUESTIONS = CIVIL_QUESTIONS + COMPUTER_QUESTIONS + UPGS_QUESTIONS
+
+
+def apply_blocked_filter():
+    """ब्लॉक किए गए QID को मेमोरी के सभी बैंकों से तुरंत हटाता है"""
+    global CIVIL_QUESTIONS, COMPUTER_QUESTIONS, UPGS_QUESTIONS, ALL_QUESTIONS
+    if not BLOCKED_QIDS:
+        return
+    CIVIL_QUESTIONS = [q for q in CIVIL_QUESTIONS if q["qid"] not in BLOCKED_QIDS]
+    COMPUTER_QUESTIONS = [q for q in COMPUTER_QUESTIONS if q["qid"] not in BLOCKED_QIDS]
+    UPGS_QUESTIONS = [q for q in UPGS_QUESTIONS if q["qid"] not in BLOCKED_QIDS]
+    ALL_QUESTIONS = CIVIL_QUESTIONS + COMPUTER_QUESTIONS + UPGS_QUESTIONS
+
 
 print(
     f"📚 Loaded Banks -> Civil: {len(CIVIL_QUESTIONS)} | "
@@ -101,7 +149,7 @@ print(
 USER_CACHE = {}        # {user_id: {"name": str, "correct": int, "wrong": int, "total": int, "time_sec": float}}
 USER_HISTORY = {}      # {str(user_id): [ {date, type, score, correct, wrong, total, time_sec, acc}, ... ]}
 VIP_USERS = {}         # {user_id: {"name": str, "expiry": "YYYY-MM-DD"}}
-DAILY_USAGE = {"date": "", "counts": {}}  # रोज़ाना 30 सवालों की फ्री लिमिट ट्रैक करने के लिए
+DAILY_USAGE = {"date": "", "counts": {}}
 ACTIVE_POLLS = {}      # {poll_id: {...}}
 LIVE_TESTS = {}        # {chat_id: {"scores": {...}, "active": bool, "stop_flag": bool, "mode": str}}
 SUBJECT_SESSIONS = {}  # {user_id: {"subject": str, "cat": str, "correct": int, "wrong": int, "total": int, "time_sec": float, "start_ts": float}}
@@ -192,7 +240,6 @@ def build_vip_pitch(user_id: int, custom_header: str = None):
 
 
 async def send_vip_pitch(bot, chat_id: int, user_id: int, custom_header: str = None):
-    """₹119 का प्री-फिल्ड UPI QR कोड और UPI ID भेजता है (एरर होने पर टेक्स्ट फॉलबैक)"""
     text, markup = build_vip_pitch(user_id, custom_header=custom_header)
     upi_uri = f"upi://pay?pa={UPI_ID}&pn=The%20Professor%20JE&am={VIP_PLAN_AMOUNT}&cu=INR&tn=VIP_{user_id}"
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&margin=15&data={quote(upi_uri, safe='')}"
@@ -288,10 +335,21 @@ def format_poll_question(q: dict, prefix: str = "") -> str:
     return utf16_trim(full, 285)
 
 
-async def safe_send_poll(bot, chat_id: int, pool: list, q: dict, prefix: str = "", open_period: int = None, reply_markup=None):
+async def safe_send_poll(
+    bot,
+    chat_id: int,
+    pool: list,
+    q: dict,
+    prefix: str = "",
+    open_period: int = None,
+    markup_builder=None,
+):
     candidates = [q] + (random.sample(pool, min(4, len(pool))) if pool else [])
     for cand in candidates:
+        if cand.get("qid") in BLOCKED_QIDS:
+            continue
         try:
+            reply_markup = markup_builder(cand["qid"]) if markup_builder else None
             kwargs = {
                 "chat_id": chat_id,
                 "question": format_poll_question(cand, prefix=prefix),
@@ -365,6 +423,38 @@ async def sync_load_vips():
                     print(f"💎 Google Sheet से {len(VIP_USERS)} VIP रिकॉर्ड लोड हुए।")
     except Exception as e:
         print(f"⚠️ VIP Load Error: {e}")
+
+
+async def sync_load_blocked():
+    if not SHEET_URL.startswith("http"):
+        return
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{SHEET_URL}?action=get_blocked", timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, list):
+                        BLOCKED_QIDS.update(str(x) for x in data if x)
+                        save_blocked_local()
+                        apply_blocked_filter()
+                        print(f"🗑️ Google Sheet से {len(BLOCKED_QIDS)} ब्लॉक सवाल लोड हुए।")
+    except Exception as e:
+        print(f"⚠️ Blocked Load Error: {e}")
+
+
+async def sync_block_question(qid: str, preview: str):
+    BLOCKED_QIDS.add(qid)
+    save_blocked_local()
+    apply_blocked_filter()
+    if not SHEET_URL.startswith("http"):
+        return
+    try:
+        params = {"action": "block_q", "qid": qid, "preview": preview[:120]}
+        async with aiohttp.ClientSession() as session:
+            async with session.get(SHEET_URL, params=params, timeout=8) as _:
+                pass
+    except Exception as e:
+        print(f"⚠️ Block Sync Error: {e}")
 
 
 async def sync_set_vip(user_id: int, name: str, expiry_str: str):
@@ -485,6 +575,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/quiz` या `/daily` — तुरंत मिक्स क्विज़ प्रश्न\n"
         "• `/mock` — 15 प्रश्नों का तेज़ Live Mock Test\n"
         "• `/sunday` — 100 प्रश्नों का पूरा UPSSSC JE पेपर (DM में VIP)\n"
+        "• `/rank` — 2026 Target & Mock Analyzer + 2024 Form\n"
         "• `/vip` — VIP प्लान की जानकारी और UPI QR कोड देखें\n"
         "• `/stop` — चलता हुआ टेस्ट बंद करें (ग्रुप में केवल Admin)\n"
         "• `/leaderboard` — Toppers रैंकिंग\n"
@@ -541,15 +632,23 @@ async def cmd_random_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ALL_QUESTIONS:
         return
     q = random.choice(ALL_QUESTIONS)
-    btns = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("➡️ अगला मिक्स सवाल (Next MCQ)", callback_data="rand_next")]]
-    )
+
+    def _mk(qid):
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("➡️ अगला मिक्स सवाल", callback_data="rand_next"),
+                    InlineKeyboardButton("🚩 Report", callback_data=f"rep_q|{qid}"),
+                ]
+            ]
+        )
+
     sent, used_q = await safe_send_poll(
         context.bot,
         update.effective_chat.id,
         ALL_QUESTIONS,
         q,
-        reply_markup=btns,
+        markup_builder=_mk,
     )
     if sent:
         ACTIVE_POLLS[sent.poll.id] = {
@@ -721,7 +820,8 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🏗️ Civil प्रश्न: *{len(CIVIL_QUESTIONS):,}*\n"
         f"💻 Computer प्रश्न: *{len(COMPUTER_QUESTIONS):,}*\n"
         f"🗺️ UP GS प्रश्न: *{len(UPGS_QUESTIONS):,}*\n"
-        f"📚 कुल प्रश्न बैंक: *{len(ALL_QUESTIONS):,}*",
+        f"📚 कुल सक्रिय प्रश्न: *{len(ALL_QUESTIONS):,}*\n"
+        f"🗑️ ब्लॉक/हटाए गए प्रश्न: *{len(BLOCKED_QIDS)}*",
         parse_mode="Markdown",
     )
 
@@ -906,11 +1006,15 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text = update.message.text.strip()
+    menu_buttons = {
+        "📚 Subject Wise MCQ", "⚡ Random / Daily Quiz", "📝 Quick Mock (15Q)",
+        "🔥 Sunday Grand Exam (100Q)", "🏆 Leaderboard", "📈 My Improvement",
+        "💎 VIP Plan", "🎯 Rank Predictor", "ℹ️ Help & Menu",
+    }
 
-    if context.user_data.get("awaiting_rank_input"):
-        context.user_data["awaiting_rank_input"] = False
-        await calculate_upsssc_rank(update, text)
+    if text not in menu_buttons and await handle_rp_text(update, context, text):
         return
+    context.user_data.pop("rp_state", None)
 
     if text == "📚 Subject Wise MCQ":
         await cmd_subject(update, context)
@@ -927,18 +1031,12 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif text == "💎 VIP Plan":
         await cmd_vip(update, context)
     elif text == "🎯 Rank Predictor":
-        context.user_data["awaiting_rank_input"] = True
-        await update.message.reply_text(
-            "🎯 *UPSSSC JE Civil Rank Predictor*\n\n"
-            "अपने अंक (100 में से) और कैटेगरी लिखकर भेजें:\n"
-            "• उदाहरण: `62.5 OBC` या `65.25 UR` या `56.5 SC FEMALE`",
-            parse_mode="Markdown",
-        )
+        await show_rank_menu(update, context, NETLIFY_PREDICTOR_URL)
     elif text == "ℹ️ Help & Menu":
         await cmd_help(update, context)
 
 
-# -------------------- SUBJECT-WISE & TERMINATE CALLBACKS --------------------
+# -------------------- SUBJECT-WISE & REPORT/DELETE CALLBACKS --------------------
 async def send_subject_question(chat_id: int, chat_type: str, user_id: int, user_name: str, cat: str, subject: str, context: ContextTypes.DEFAULT_TYPE):
     if chat_type == "private":
         if get_remaining_quota(user_id) <= 0:
@@ -978,14 +1076,18 @@ async def send_subject_question(chat_id: int, chat_type: str, user_id: int, user
     q_num = sess["total"] + 1
     q = random.choice(pool)
 
-    controls = InlineKeyboardMarkup(
-        [
+    def _mk(qid):
+        return InlineKeyboardMarkup(
             [
-                InlineKeyboardButton("➡️ अगला सवाल (Next)", callback_data=f"sub_{cat}|{subject}"),
-                InlineKeyboardButton("🛑 Terminate Test", callback_data="term_subject"),
+                [
+                    InlineKeyboardButton("➡️ अगला सवाल (Next)", callback_data=f"sub_{cat}|{subject}"),
+                    InlineKeyboardButton("🛑 Terminate Test", callback_data="term_subject"),
+                ],
+                [
+                    InlineKeyboardButton("🚩 Report Error", callback_data=f"rep_q|{qid}"),
+                ],
             ]
-        ]
-    )
+        )
 
     sent_poll, used_q = await safe_send_poll(
         context.bot,
@@ -993,7 +1095,7 @@ async def send_subject_question(chat_id: int, chat_type: str, user_id: int, user
         pool,
         q,
         prefix=f"Q{q_num}. ",
-        reply_markup=controls,
+        markup_builder=_mk,
     )
     if sent_poll:
         ACTIVE_POLLS[sent_poll.poll.id] = {
@@ -1012,6 +1114,82 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = query.message.chat
     chat_id = chat.id
 
+    # --- 1. REPORT QUESTION (DM और ग्रुप में सभी छात्र रिपोर्ट कर सकते हैं) ---
+    if data.startswith("rep_q|"):
+        qid = data.split("|", 1)[1]
+        if qid in BLOCKED_QIDS:
+            await query.answer("✅ यह सवाल पहले ही बॉट से हटाया जा चुका है!", show_alert=True)
+            return
+        q = QID_MAP.get(qid)
+        if not q:
+            await query.answer("ℹ️ सवाल डेटा उपलब्ध नहीं है।", show_alert=True)
+            return
+        if qid in REPORTED_QIDS:
+            await query.answer("🚩 यह सवाल पहले ही एडमिन को रिपोर्ट किया जा चुका है। धन्यवाद!", show_alert=True)
+            return
+
+        REPORTED_QIDS.add(qid)
+        await query.answer("🚩 रिपोर्ट एडमिन को भेज दी गई है! सहयोग के लिए धन्यवाद।", show_alert=True)
+
+        if ADMIN_ID != 0:
+            opts_lines = []
+            for idx, o in enumerate(q["options"]):
+                mark = "✅" if idx == q["answer"] else "•"
+                opts_lines.append(f"{mark} ({chr(97 + idx)}) {o}")
+            admin_msg = (
+                f"🚩 नई सवाल रिपोर्ट (QID: {qid})\n"
+                f"👤 रिपोर्टकर्ता: {user.first_name} ({user.id})\n"
+                f"📂 सेक्शन: {q.get('category', '')} | {q.get('subject', '')}\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"❓ {q.get('question', '')}\n\n"
+                + "\n".join(opts_lines)
+                + (f"\n\n💡 Exp: {q.get('explanation', '')}" if q.get("explanation") else "")
+            )
+            admin_btns = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🗑️ 1-Click Delete", callback_data=f"del_q|{qid}"),
+                        InlineKeyboardButton("✅ सही है (Ignore)", callback_data=f"ign_q|{qid}"),
+                    ]
+                ]
+            )
+            try:
+                await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg, reply_markup=admin_btns)
+            except Exception as e:
+                print(f"⚠️ Admin Report Forward Error: {e}")
+        return
+
+    # --- 2. ADMIN 1-CLICK DELETE / IGNORE ---
+    if data.startswith("del_q|"):
+        if user.id != ADMIN_ID:
+            await query.answer("⛔ केवल Admin के लिए।", show_alert=True)
+            return
+        qid = data.split("|", 1)[1]
+        q = QID_MAP.get(qid, {})
+        await sync_block_question(qid, str(q.get("question", ""))[:100])
+        await query.answer("🗑️ सवाल हमेशा के लिए हटा दिया गया!", show_alert=True)
+        try:
+            await query.edit_message_text(
+                f"{query.message.text}\n\n🗑️ [DELETED] QID {qid} को बॉट व Google Sheet से स्थायी रूप से ब्लॉक कर दिया गया।"
+            )
+        except Exception:
+            pass
+        return
+
+    if data.startswith("ign_q|"):
+        if user.id != ADMIN_ID:
+            await query.answer("⛔ केवल Admin के लिए।", show_alert=True)
+            return
+        qid = data.split("|", 1)[1]
+        REPORTED_QIDS.discard(qid)
+        await query.answer("✅ रिपोर्ट Ignored।", show_alert=False)
+        try:
+            await query.edit_message_text(f"{query.message.text}\n\n✅ [IGNORED] सवाल बॉट में बना रहेगा।")
+        except Exception:
+            pass
+        return
+
+    # --- 3. GROUP ADMIN LOCK (बाकी सभी कंट्रोल ग्रुप में केवल Admin के लिए) ---
     if chat.type != "private":
         if not await is_chat_admin(chat_id, chat.type, user.id, context):
             await query.answer(
@@ -1021,6 +1199,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     await query.answer()
+
+    # --- 4. STEP 5: RANK & TARGET ANALYZER ---
+    if await handle_rp_callback(update, context, USER_HISTORY, NETLIFY_PREDICTOR_URL):
+        return
 
     if data == "send_pay_ss":
         context.user_data["awaiting_payment_ss"] = True
@@ -1066,15 +1248,23 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not ALL_QUESTIONS:
             return
         q = random.choice(ALL_QUESTIONS)
-        btns = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("➡️ अगला मिक्स सवाल (Next MCQ)", callback_data="rand_next")]]
-        )
+
+        def _mk(qid):
+            return InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("➡️ अगला मिक्स सवाल", callback_data="rand_next"),
+                        InlineKeyboardButton("🚩 Report", callback_data=f"rep_q|{qid}"),
+                    ]
+                ]
+            )
+
         sent, used_q = await safe_send_poll(
             context.bot,
             chat_id,
             ALL_QUESTIONS,
             q,
-            reply_markup=btns,
+            markup_builder=_mk,
         )
         if sent:
             ACTIVE_POLLS[sent.poll.id] = {
@@ -1166,6 +1356,9 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
     )
     await asyncio.sleep(5)
 
+    def _live_rep_mk(qid):
+        return InlineKeyboardMarkup([[InlineKeyboardButton("🚩 Report Error", callback_data=f"rep_q|{qid}")]])
+
     hit_free_limit = False
     for idx, q in enumerate(test_qs, 1):
         if LIVE_TESTS.get(chat_id, {}).get("stop_flag"):
@@ -1184,6 +1377,7 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, mode: 
             q,
             prefix=f"Q{idx}/{len(test_qs)}. ",
             open_period=wait_sec,
+            markup_builder=_live_rep_mk,
         )
         if not sent_poll:
             continue
@@ -1276,82 +1470,6 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
         rec["time_sec"] += elapsed
 
 
-# -------------------- UPSSSC JE RANK PREDICTOR --------------------
-async def calculate_upsssc_rank(update: Update, raw_text: str):
-    parts = raw_text.strip().upper().split()
-    try:
-        marks = float(parts[0])
-        if marks < 0 or marks > 100:
-            raise ValueError
-    except ValueError:
-        await update.message.reply_text(
-            "❌ कृपया सही अंक लिखें (0 से 100 के बीच)। उदाहरण: `62.5 OBC`", parse_mode="Markdown"
-        )
-        return
-
-    cat = parts[1] if len(parts) > 1 else "UR"
-    horiz = parts[2] if len(parts) > 2 else ""
-
-    if marks >= 74:
-        est_rank = max(1, int((86 - marks) * 28))
-    elif marks >= 67:
-        est_rank = int(340 + (74 - marks) * 165)
-    elif marks >= 62:
-        est_rank = int(1495 + (67 - marks) * 320)
-    elif marks >= 57:
-        est_rank = int(3095 + (62 - marks) * 480)
-    else:
-        est_rank = int(5495 + (57 - marks) * 650)
-
-    if horiz in ["FEMALE", "DFF", "PH", "EX"]:
-        status = "✅ Strong Selection & Good Dept Chance (Horizontal Quota)"
-        dept = "UP PWD / Irrigation / RED"
-    elif cat == "UR":
-        if marks >= 66.5:
-            status, dept = "✅ Safe for Final Selection & UP PWD", "UP PWD / Irrigation"
-        elif marks >= 63.0:
-            status, dept = "✅ Strong Final Selection Chance", "RED / Irrigation / Jal Nigam"
-        elif marks >= 59.5:
-            status, dept = "🟡 DV Call Expected (Borderline)", "Jal Nigam / Minor Dept"
-        else:
-            status, dept = "🟠 DV Call Possible — आगामी भर्ती की तैयारी जारी रखें", "आगामी UPSSSC JE भर्ती"
-    elif cat in ["OBC", "EWS"]:
-        if marks >= 64.5:
-            status, dept = "✅ Safe for Final Selection & UP PWD", "UP PWD / RED"
-        elif marks >= 61.0:
-            status, dept = "✅ Strong Final Selection Chance", "RED / Irrigation / Jal Nigam"
-        elif marks >= 57.5:
-            status, dept = "🟡 DV Call Expected (Borderline)", "Jal Nigam / Parishad / Nigam"
-        else:
-            status, dept = "🟠 DV Call Possible — आगामी भर्ती की तैयारी जारी रखें", "आगामी UPSSSC JE भर्ती"
-    elif cat == "SC":
-        if marks >= 57.5:
-            status, dept = "✅ Safe for Final Selection & Top Dept", "UP PWD / RED / Irrigation"
-        elif marks >= 53.5:
-            status, dept = "✅ Strong Final Selection Chance", "Irrigation / Jal Nigam / RED"
-        else:
-            status, dept = "🟡 DV Call / Borderline", "आगामी UPSSSC JE भर्ती"
-    else:
-        if marks >= 49.0:
-            status, dept = "✅ Safe for Final Selection", "UP PWD / Irrigation / Jal Nigam"
-        else:
-            status, dept = "🟡 DV Call Possible", "आगामी UPSSSC JE भर्ती"
-
-    reply = (
-        f"🎯 *UPSSSC JE Civil (4612 Posts) विश्लेषण*\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📝 स्कोर: *{marks} / 100*\n"
-        f"🏷️ कैटेगरी: *{cat} {horiz}*\n"
-        f"🏅 अनुमानित ओवरऑल रैंक: *~{est_rank:,}*\n"
-        f"📌 स्थिति: *{status}*\n"
-        f"🏛️ संभावित विभाग: *{dept}*"
-    )
-    btn = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🌐 Open Detailed Rank Predictor Web", url=NETLIFY_PREDICTOR_URL)]]
-    )
-    await update.message.reply_text(reply, reply_markup=btn, parse_mode="Markdown")
-
-
 # -------------------- SCHEDULED TESTS (DAILY 9 PM & SUNDAY 8 PM IST) --------------------
 async def scheduled_daily_9pm(context: ContextTypes.DEFAULT_TYPE):
     if GROUP_CHAT_ID != 0 and not LIVE_TESTS.get(GROUP_CHAT_ID, {}).get("active"):
@@ -1372,12 +1490,14 @@ async def health_check(request):
 async def main():
     await sync_load_leaderboard()
     await sync_load_vips()
+    await sync_load_blocked()
 
     app = ApplicationBuilder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("vip", cmd_vip))
+    app.add_handler(CommandHandler("rank", lambda u, c: show_rank_menu(u, c, NETLIFY_PREDICTOR_URL)))
     app.add_handler(CommandHandler("subject", cmd_subject))
     app.add_handler(CommandHandler("quiz", cmd_random_quiz))
     app.add_handler(CommandHandler("daily", cmd_random_quiz))
