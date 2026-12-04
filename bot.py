@@ -4,7 +4,7 @@ import random
 import asyncio
 import datetime
 import logging
-from typing import Optional
+from typing import Optional, Set
 import pytz
 import aiohttp
 from aiohttp import web
@@ -42,16 +42,68 @@ logger = logging.getLogger("professor_je_bot")
 # ================= CONFIGURATION (Render Environment Variables) =================
 TOKEN = os.getenv("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
 SHEET_URL = os.getenv("SHEET_WEBAPP_URL", "YOUR_GOOGLE_APPS_SCRIPT_URL")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID", "0"))
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0").strip() or "0")
+RAW_GROUP_IDS = os.getenv("GROUP_CHAT_ID", "") or os.getenv("GROUP_CHAT_IDS", "")
 NETLIFY_PREDICTOR_URL = os.getenv("PREDICTOR_URL", "https://your-upsssc-predictor.netlify.app")
 PORT = int(os.getenv("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
 QUESTIONS_FILE = "questions.json"
+GROUPS_FILE = "active_groups.json"
 TMP_PDF_DIR = "/tmp/professor_docs"
 # ================================================================================
 
 os.makedirs(TMP_PDF_DIR, exist_ok=True)
+
+
+def _parse_group_ids(raw: str) -> Set[int]:
+    ids: Set[int] = set()
+    for part in str(raw or "").replace(";", ",").replace(" ", ",").split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        try:
+            gid = int(cleaned)
+            if gid != 0:
+                ids.add(gid)
+        except ValueError:
+            logger.warning(f"Invalid GROUP_CHAT_ID entry skipped: {cleaned}")
+    return ids
+
+
+def load_active_groups() -> Set[int]:
+    groups = _parse_group_ids(RAW_GROUP_IDS)
+    if os.path.exists(GROUPS_FILE):
+        try:
+            with open(GROUPS_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                if isinstance(saved, dict):
+                    for g in saved.get("added", []):
+                        groups.add(int(g))
+                    for g in saved.get("removed", []):
+                        groups.discard(int(g))
+        except Exception as e:
+            logger.warning(f"Groups file load error: {e}")
+    return groups
+
+
+def _save_group_overrides(added: Set[int], removed: Set[int]):
+    try:
+        tmp = f"{GROUPS_FILE}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"added": sorted(added), "removed": sorted(removed)}, f, indent=2)
+        os.replace(tmp, GROUPS_FILE)
+    except Exception as e:
+        logger.warning(f"Groups file save error: {e}")
+
+
+ENV_GROUP_IDS = _parse_group_ids(RAW_GROUP_IDS)
+ACTIVE_GROUPS: Set[int] = load_active_groups()
+GROUP_ADDED_RUNTIME: Set[int] = ACTIVE_GROUPS - ENV_GROUP_IDS
+GROUP_REMOVED_RUNTIME: Set[int] = ENV_GROUP_IDS - ACTIVE_GROUPS
+
+
+def is_admin(user_id: int) -> bool:
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
 
 
 def load_questions_bank(path: str = QUESTIONS_FILE):
@@ -164,6 +216,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         asyncio.create_task(sync_update_user(user.id, user.first_name, 0, 0))
 
     if update.effective_chat.type != "private":
+        # केवल एक्टिव ग्रुप में ही रिप्लाई करें; बंद ग्रुप में बॉट शांत रहेगा
+        if update.effective_chat.id not in ACTIVE_GROUPS:
+            return
         await update.message.reply_text(
             "👋 *The Professor Bot* सक्रिय है!\n"
             "• ग्रुप में रोज़ रात *9:00 PM* पर Auto Live Test होगा।\n"
@@ -189,6 +244,7 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"📊 *Admin Dashboard*\n\n"
         f"👥 कुल रजिस्टर्ड छात्र: *{len(USER_CACHE)}*\n"
+        f"📢 सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
         f"🏗️ Civil प्रश्न (स्टॉक): *{civil_cnt:,}*\n"
         f"💻 Non-Tech प्रश्न (स्टॉक): *{nontech_cnt:,}*",
         parse_mode="Markdown",
@@ -196,12 +252,9 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Hidden admin-only command (/sync) to clear old questions cleanly.
-    Normal users get zero response.
-    """
+    """Hidden admin-only command (/sync) to clear old questions cleanly."""
     global QUESTIONS
-    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
 
     save_bank([], QUESTIONS_FILE, overwrite=True)
@@ -210,15 +263,149 @@ async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("✅ पुराना स्टॉक साफ़ हो गया। अब सभी विषयों में नए वेरिफाइड प्रश्न अपने-आप लोड होंगे।")
 
 
+# -------------------- MULTI-GROUP ADMIN CONTROLS --------------------
+async def admin_add_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Admin-only: किसी भी ग्रुप को तुरंत चालू करें।
+    उपयोग: ग्रुप के अंदर `/addgroup` लिखें, या DM में `/addgroup -1001234567890` भेजें।
+    """
+    if not is_admin(update.effective_user.id):
+        return
+
+    target_id = None
+    if context.args:
+        try:
+            target_id = int(context.args[0].strip())
+        except ValueError:
+            await update.message.reply_text("❌ सही Group Chat ID लिखें। उदाहरण: `/addgroup -1001234567890`", parse_mode="Markdown")
+            return
+    elif update.effective_chat.type != "private":
+        target_id = update.effective_chat.id
+
+    if not target_id:
+        await update.message.reply_text("उपयोग: ग्रुप में `/addgroup` लिखें या DM में `/addgroup -100xxxxxxxxxx` भेजें।", parse_mode="Markdown")
+        return
+
+    ACTIVE_GROUPS.add(target_id)
+    GROUP_REMOVED_RUNTIME.discard(target_id)
+    if target_id not in ENV_GROUP_IDS:
+        GROUP_ADDED_RUNTIME.add(target_id)
+    _save_group_overrides(GROUP_ADDED_RUNTIME, GROUP_REMOVED_RUNTIME)
+
+    await update.message.reply_text(
+        f"✅ ग्रुप `{target_id}` अब *सक्रिय (ON)* है।\n"
+        f"📢 कुल सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
+        "_(स्थायी सेव के लिए Render के `GROUP_CHAT_ID` में भी कॉमा लगाकर जोड़ दें)_",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_remove_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Admin-only: किसी भी ग्रुप को तुरंत बंद करें।
+    उपयोग: ग्रुप के अंदर `/removegroup` लिखें, या DM में `/removegroup -1001234567890` भेजें।
+    """
+    if not is_admin(update.effective_user.id):
+        return
+
+    target_id = None
+    if context.args:
+        try:
+            target_id = int(context.args[0].strip())
+        except ValueError:
+            await update.message.reply_text("❌ सही Group Chat ID लिखें। उदाहरण: `/removegroup -1001234567890`", parse_mode="Markdown")
+            return
+    elif update.effective_chat.type != "private":
+        target_id = update.effective_chat.id
+
+    if not target_id:
+        await update.message.reply_text("उपयोग: ग्रुप में `/removegroup` लिखें या DM में `/removegroup -100xxxxxxxxxx` भेजें।", parse_mode="Markdown")
+        return
+
+    ACTIVE_GROUPS.discard(target_id)
+    GROUP_ADDED_RUNTIME.discard(target_id)
+    if target_id in ENV_GROUP_IDS:
+        GROUP_REMOVED_RUNTIME.add(target_id)
+    _save_group_overrides(GROUP_ADDED_RUNTIME, GROUP_REMOVED_RUNTIME)
+
+    await update.message.reply_text(
+        f"⛔ ग्रुप `{target_id}` अब *बंद (OFF)* कर दिया गया है।\n"
+        f"📢 शेष सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
+        "_(स्थायी रूप से हटाने के लिए Render के `GROUP_CHAT_ID` से भी यह ID हटा दें)_",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_list_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only: सभी सक्रिय ग्रुप IDs देखें।"""
+    if not is_admin(update.effective_user.id):
+        return
+
+    if not ACTIVE_GROUPS:
+        await update.message.reply_text("📢 अभी कोई भी ग्रुप सक्रिय नहीं है। `/addgroup -100xxxx` से जोड़ें।", parse_mode="Markdown")
+        return
+
+    lines = ["📢 *सक्रिय ग्रुप लिस्ट (Active Groups):*\n"]
+    for idx, gid in enumerate(sorted(ACTIVE_GROUPS), 1):
+        title = ""
+        try:
+            chat = await context.bot.get_chat(gid)
+            if chat and chat.title:
+                title = f" — {chat.title}"
+        except Exception:
+            pass
+        lines.append(f"{idx}. `{gid}`{title}")
+
+    lines.append("\n💡 *Render के लिए कॉमा-सेपरेटेड वैल्यू:*")
+    lines.append(f"`{','.join(str(g) for g in sorted(ACTIVE_GROUPS))}`")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
 async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if ADMIN_ID != 0 and update.effective_user.id != ADMIN_ID:
         await update.message.reply_text("⛔ यह कमांड केवल Admin के लिए है।")
         return
-    target_chat = GROUP_CHAT_ID if GROUP_CHAT_ID != 0 else update.effective_chat.id
-    if LIVE_TESTS.get(target_chat, {}).get("active"):
-        await update.message.reply_text("⚠️ पहले से एक Live Test चल रहा है!")
+
+    # केस 1: कमांड के साथ किसी खास ग्रुप की ID दी गई हो (/livetest -100123456)
+    if context.args:
+        try:
+            target_id = int(context.args[0].strip())
+            if LIVE_TESTS.get(target_id, {}).get("active"):
+                await update.message.reply_text(f"⚠️ ग्रुप `{target_id}` में पहले से Live Test चल रहा है!", parse_mode="Markdown")
+                return
+            asyncio.create_task(run_live_test(target_id, context, num_q=15))
+            await update.message.reply_text(f"🚀 ग्रुप `{target_id}` में Live Test शुरू कर दिया गया।", parse_mode="Markdown")
+            return
+        except ValueError:
+            pass
+
+    # केस 2: अगर किसी ग्रुप के अंदर /livetest लिखा गया हो
+    if update.effective_chat.type != "private":
+        cid = update.effective_chat.id
+        if cid not in ACTIVE_GROUPS:
+            await update.message.reply_text("⚠️ यह ग्रुप अभी बंद है। पहले `/addgroup` चलाकर इसे चालू करें।", parse_mode="Markdown")
+            return
+        if LIVE_TESTS.get(cid, {}).get("active"):
+            await update.message.reply_text("⚠️ इस ग्रुप में पहले से एक Live Test चल रहा है!")
+            return
+        asyncio.create_task(run_live_test(cid, context, num_q=15))
         return
-    asyncio.create_task(run_live_test(target_chat, context, num_q=15))
+
+    # केस 3: अगर DM से बिना ID के /livetest भेजा गया हो -> सभी सक्रिय ग्रुप में एक साथ शुरू करें
+    if not ACTIVE_GROUPS:
+        cid = update.effective_chat.id
+        if LIVE_TESTS.get(cid, {}).get("active"):
+            await update.message.reply_text("⚠️ पहले से एक Live Test चल रहा है!")
+            return
+        asyncio.create_task(run_live_test(cid, context, num_q=15))
+        return
+
+    started = 0
+    for gid in list(ACTIVE_GROUPS):
+        if not LIVE_TESTS.get(gid, {}).get("active"):
+            asyncio.create_task(run_live_test(gid, context, num_q=15))
+            started += 1
+    await update.message.reply_text(f"🚀 *{started}* सक्रिय ग्रुप में Live Test शुरू कर दिया गया है।", parse_mode="Markdown")
 
 
 async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -251,7 +438,7 @@ async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if update.effective_chat.type != "private":
         return
-    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
 
     doc = update.message.document
@@ -474,72 +661,74 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, num_q:
     global QUESTIONS
     LIVE_TESTS[chat_id] = {"scores": {}, "active": True}
 
-    if len(QUESTIONS) < num_q:
-        wait_msg = await context.bot.send_message(chat_id=chat_id, text="⏳ टेस्ट पेपर तैयार हो रहा है...")
-        picks = random.sample(SUBJECTS_BY_CATEGORY["Civil"], k=min(2, len(SUBJECTS_BY_CATEGORY["Civil"])))
-        for sub in picks:
-            await _silent_refill_subject("Civil", sub, count=max(6, num_q // 2 + 2))
-        try:
-            await wait_msg.delete()
-        except Exception:
-            pass
+    try:
+        if len(QUESTIONS) < num_q:
+            wait_msg = await context.bot.send_message(chat_id=chat_id, text="⏳ टेस्ट पेपर तैयार हो रहा है...")
+            picks = random.sample(SUBJECTS_BY_CATEGORY["Civil"], k=min(2, len(SUBJECTS_BY_CATEGORY["Civil"])))
+            for sub in picks:
+                await _silent_refill_subject("Civil", sub, count=max(6, num_q // 2 + 2))
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
 
-    if not QUESTIONS:
-        LIVE_TESTS[chat_id]["active"] = False
-        await context.bot.send_message(chat_id=chat_id, text="⚠️ अभी टेस्ट पेपर लोड नहीं हो सका, कृपया थोड़ी देर बाद प्रयास करें।")
-        return
+        if not QUESTIONS:
+            await context.bot.send_message(chat_id=chat_id, text="⚠️ अभी टेस्ट पेपर लोड नहीं हो सका, कृपया थोड़ी देर बाद प्रयास करें।")
+            return
 
-    test_qs = random.sample(QUESTIONS, min(num_q, len(QUESTIONS)))
+        test_qs = random.sample(QUESTIONS, min(num_q, len(QUESTIONS)))
 
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=(
-            "🚨 *UPSSSC JE LIVE TEST शुरू हो रहा है!*\n\n"
-            f"📌 कुल प्रश्न: *{len(test_qs)}* (सभी विषयों से मिक्स)\n"
-            "⏱️ समय प्रति प्रश्न: *25 सेकंड*\n"
-            "📊 मार्किंग: *+1 सही | -0.25 गलत*\n\n"
-            "तैयार हो जाइए... पहला प्रश्न 5 सेकंड में!"
-        ),
-        parse_mode="Markdown",
-    )
-    await asyncio.sleep(5)
-
-    for idx, q in enumerate(test_qs, 1):
-        sent_poll = await context.bot.send_poll(
-            chat_id=chat_id,
-            question=f"Q{idx}/{len(test_qs)} [{q['subject']}]: {q['question']}"[:295],
-            options=[str(o)[:95] for o in q["options"][:4]],
-            type=Poll.QUIZ,
-            correct_option_id=int(q["correct_id"]),
-            explanation=str(q.get("explanation", ""))[:195],
-            open_period=25,
-            is_anonymous=False,
-        )
-        ACTIVE_POLLS[sent_poll.poll.id] = {
-            "correct_id": int(q["correct_id"]),
-            "chat_id": chat_id,
-            "is_live": True,
-        }
-        await asyncio.sleep(27)
-
-    scores = LIVE_TESTS[chat_id]["scores"]
-    LIVE_TESTS[chat_id]["active"] = False
-
-    if not scores:
         await context.bot.send_message(
-            chat_id=chat_id, text="⏱️ *Live Test समाप्त!* इस राउंड में कोई उत्तर दर्ज नहीं हुआ।", parse_mode="Markdown"
+            chat_id=chat_id,
+            text=(
+                "🚨 *UPSSSC JE LIVE TEST शुरू हो रहा है!*\n\n"
+                f"📌 कुल प्रश्न: *{len(test_qs)}* (सभी विषयों से मिक्स)\n"
+                "⏱️ समय प्रति प्रश्न: *25 सेकंड*\n"
+                "📊 मार्किंग: *+1 सही | -0.25 गलत*\n\n"
+                "तैयार हो जाइए... पहला प्रश्न 5 सेकंड में!"
+            ),
+            parse_mode="Markdown",
         )
-        return
+        await asyncio.sleep(5)
 
-    ranked = sorted(scores.values(), key=lambda x: x["score"], reverse=True)
-    medals = ["🥇", "🥈", "🥉"]
-    res_lines = ["🏁 *LIVE TEST FINAL SCORECARD*\n"]
-    for i, u in enumerate(ranked[:15], 1):
-        badge = medals[i - 1] if i <= 3 else f"{i}."
-        res_lines.append(f"{badge} *{u['name']}* — `{u['score']:.2f}` अंक")
+        for idx, q in enumerate(test_qs, 1):
+            sent_poll = await context.bot.send_poll(
+                chat_id=chat_id,
+                question=f"Q{idx}/{len(test_qs)} [{q['subject']}]: {q['question']}"[:295],
+                options=[str(o)[:95] for o in q["options"][:4]],
+                type=Poll.QUIZ,
+                correct_option_id=int(q["correct_id"]),
+                explanation=str(q.get("explanation", ""))[:195],
+                open_period=25,
+                is_anonymous=False,
+            )
+            ACTIVE_POLLS[sent_poll.poll.id] = {
+                "correct_id": int(q["correct_id"]),
+                "chat_id": chat_id,
+                "is_live": True,
+            }
+            await asyncio.sleep(27)
 
-    res_lines.append("\n🔥 _शानदार प्रयास! रोज़ प्रैक्टिस जारी रखें।_")
-    await context.bot.send_message(chat_id=chat_id, text="\n".join(res_lines), parse_mode="Markdown")
+        scores = LIVE_TESTS[chat_id]["scores"]
+        if not scores:
+            await context.bot.send_message(
+                chat_id=chat_id, text="⏱️ *Live Test समाप्त!* इस राउंड में कोई उत्तर दर्ज नहीं हुआ।", parse_mode="Markdown"
+            )
+            return
+
+        ranked = sorted(scores.values(), key=lambda x: x["score"], reverse=True)
+        medals = ["🥇", "🥈", "🥉"]
+        res_lines = ["🏁 *LIVE TEST FINAL SCORECARD*\n"]
+        for i, u in enumerate(ranked[:15], 1):
+            badge = medals[i - 1] if i <= 3 else f"{i}."
+            res_lines.append(f"{badge} *{u['name']}* — `{u['score']:.2f}` अंक")
+
+        res_lines.append("\n🔥 _शानदार प्रयास! रोज़ प्रैक्टिस जारी रखें।_")
+        await context.bot.send_message(chat_id=chat_id, text="\n".join(res_lines), parse_mode="Markdown")
+    except Exception as e:
+        logger.warning(f"Live test error in chat {chat_id}: {e}")
+    finally:
+        LIVE_TESTS[chat_id]["active"] = False
 
 
 async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -653,8 +842,9 @@ async def calculate_upsssc_rank(update: Update, raw_text: str):
 
 # -------------------- SCHEDULED DAILY LIVE TEST (9:00 PM IST) --------------------
 async def scheduled_daily_test(context: ContextTypes.DEFAULT_TYPE):
-    if GROUP_CHAT_ID != 0 and not LIVE_TESTS.get(GROUP_CHAT_ID, {}).get("active"):
-        asyncio.create_task(run_live_test(GROUP_CHAT_ID, context, num_q=15))
+    for gid in list(ACTIVE_GROUPS):
+        if not LIVE_TESTS.get(gid, {}).get("active"):
+            asyncio.create_task(run_live_test(gid, context, num_q=15))
 
 
 # -------------------- RENDER FREE HEALTH SERVER --------------------
@@ -670,6 +860,9 @@ async def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", admin_stats))
     app.add_handler(CommandHandler("sync", admin_sync_bank))
+    app.add_handler(CommandHandler("addgroup", admin_add_group))
+    app.add_handler(CommandHandler("removegroup", admin_remove_group))
+    app.add_handler(CommandHandler("groups", admin_list_groups))
     app.add_handler(CommandHandler("livetest", admin_livetest))
     app.add_handler(CommandHandler("broadcast", admin_broadcast))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_admin_pdf))
@@ -677,7 +870,7 @@ async def main():
     app.add_handler(PollAnswerHandler(handle_poll_answer))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu))
 
-    if app.job_queue and GROUP_CHAT_ID != 0:
+    if app.job_queue:
         app.job_queue.run_daily(
             scheduled_daily_test,
             time=datetime.time(hour=21, minute=0, tzinfo=IST),
@@ -693,7 +886,7 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    logger.info(f"Bot & Health Server live on port {PORT}...")
+    logger.info(f"Bot & Health Server live on port {PORT} | Active Groups: {sorted(ACTIVE_GROUPS)}")
     await asyncio.Event().wait()
 
 
