@@ -4,7 +4,7 @@ import random
 import asyncio
 import datetime
 import logging
-from typing import Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import pytz
 import aiohttp
 from aiohttp import web
@@ -53,17 +53,28 @@ GROUPS_FILE = "active_groups.json"
 TMP_PDF_DIR = "/tmp/professor_docs"
 
 # Background Pre-Loader settings
-PRELOAD_MIN_PER_SUBJECT = int(os.getenv("PRELOAD_MIN_PER_SUBJECT", "4"))
+PRELOAD_MIN_CIVIL = int(os.getenv("PRELOAD_MIN_CIVIL", "5"))
+PRELOAD_MIN_COMPUTER = int(os.getenv("PRELOAD_MIN_COMPUTER", "16"))
+PRELOAD_MIN_UPGS = int(os.getenv("PRELOAD_MIN_UPGS", "10"))
 PRELOAD_BATCH_SIZE = int(os.getenv("PRELOAD_BATCH_SIZE", "6"))
-PRELOAD_SLEEP_SEC = float(os.getenv("PRELOAD_SLEEP_SEC", "6.0"))
+PRELOAD_SLEEP_SEC = float(os.getenv("PRELOAD_SLEEP_SEC", "5.5"))
 
-# VIP & Daily Free Quota Configuration (Override anytime from Render Env)
+# VIP & Daily Free Quota Configuration (₹159 for 365 Days / 1 Year)
 VIP_ENABLED = os.getenv("VIP_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 FREE_DAILY_LIMIT = int(os.getenv("FREE_DAILY_LIMIT", "30"))
-VIP_PRICE = int(os.getenv("VIP_PRICE", "119"))
-VIP_DAYS = int(os.getenv("VIP_DAYS", "90"))
+VIP_PRICE = int(os.getenv("VIP_PRICE", "159"))
+VIP_DAYS = int(os.getenv("VIP_DAYS", "365"))
 UPI_ID = os.getenv("UPI_ID", "theprofessorst@ybl").strip()
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@theprofessorST").strip()
+
+# Exam Schedule Distributions
+# Daily 9:00 PM MCQ: 25Q (12 Civil + 5 Computer + 8 UP GS & UP Current Affairs), +1 / 0
+DAILY_MCQ_SPEC = {"civil": 12, "computer": 5, "upgs": 8, "neg_mark": 0.0, "title": "DAILY MCQ TEST (25Q)"}
+# Sunday 7:00 PM Grand Mock: 100Q (65 Civil + 15 Computer + 20 UP GS & UP Current Affairs), +1 / -0.25
+SUNDAY_MOCK_SPEC = {"civil": 65, "computer": 15, "upgs": 20, "neg_mark": 0.25, "title": "SUNDAY GRAND MOCK TEST (100Q)"}
+
+COMPUTER_SUBJECT = "Computer Knowledge"
+UP_GS_SUBJECTS = {"UP General Knowledge", "UP Current Affairs", "Current Affairs", "General Studies"}
 # ================================================================================
 
 os.makedirs(TMP_PDF_DIR, exist_ok=True)
@@ -120,7 +131,7 @@ def is_admin(user_id: int) -> bool:
     return ADMIN_ID != 0 and user_id == ADMIN_ID
 
 
-def load_questions_bank(path: str = QUESTIONS_FILE):
+def load_questions_bank(path: str = QUESTIONS_FILE) -> List[dict]:
     if not os.path.exists(path):
         return []
     try:
@@ -131,16 +142,23 @@ def load_questions_bank(path: str = QUESTIONS_FILE):
         return []
 
 
-QUESTIONS = load_questions_bank()
+QUESTIONS: List[dict] = load_questions_bank()
 
-USER_CACHE = {}        # {user_id: {"name": str, "correct": int, "total": int}}
-VIP_CACHE = {}         # {user_id: {"name": str, "plan": str, "expiry": "YYYY-MM-DD", "status": str}}
-DAILY_USAGE = {}       # {user_id: {"date": "YYYY-MM-DD", "count": int}}
-USER_SEEN = {}         # {user_id: set(question_signatures)}
-USER_LANG = {}         # {user_id: "bi" | "hi" | "en"}
-ACTIVE_POLLS = {}      # {poll_id: {"correct_id": int, "chat_id": int, "is_live": bool}}
-LIVE_TESTS = {}        # {chat_id: {"scores": {user_id: {"name": str, "score": float}}, "active": bool}}
-REFILL_LOCKS = {}      # {(cat, subject): asyncio.Lock()}
+USER_CACHE: Dict[int, dict] = {}         # {user_id: {"name": str, "correct": int, "total": int}}
+VIP_CACHE: Dict[int, dict] = {}          # {user_id: {"name": str, "plan": str, "expiry": "YYYY-MM-DD", "status": str}}
+BLOCKED_SIGS: Set[str] = set()           # Signatures blocked via Report -> Delete & Block
+DAILY_USAGE: Dict[int, dict] = {}        # {user_id: {"date": "YYYY-MM-DD", "count": int}}
+USER_SEEN: Dict[int, Set[str]] = {}      # {user_id: set(question_signatures)}
+USER_LANG: Dict[int, str] = {}           # {user_id: "bi" | "hi" | "en"}
+SUBJECT_SESSIONS: Dict[int, dict] = {}   # {user_id: {"cat": str, "subject": str, "correct": int, "wrong": int, "total": int, "active": bool}}
+ACTIVE_POLLS: Dict[str, dict] = {}       # {poll_id: {"correct_id": int, "chat_id": int, "is_live": bool, "user_id": int, "subject": str}}
+LIVE_TESTS: Dict[int, dict] = {}         # {chat_id: {"scores": {}, "active": bool, "neg_mark": float, "stop_requested": bool, "title": str}}
+REFILL_LOCKS: Dict[Tuple[str, str], asyncio.Lock] = {}
+
+# Report cache: maps short ID -> question dict + reporter tracking
+SENT_QUESTION_MAP: Dict[str, dict] = {}
+REPORTED_BY_USER: Set[Tuple[int, str]] = set()
+_Q_TOKEN_COUNTER = 0
 
 LANG_LABELS = {
     "bi": "🌐 Bilingual (Eng + हिंदी)",
@@ -152,7 +170,8 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
         ["📚 Subject Wise MCQ", "📝 Live / Mock Test"],
         ["🏆 Leaderboard", "📊 My Progress"],
-        ["🎯 JE-4612 Rank Predictor", "ℹ️ About"],
+        ["🎯 JE-4612 Rank Predictor", "👑 VIP Pass"],
+        ["ℹ️ About"],
     ],
     resize_keyboard=True,
 )
@@ -166,12 +185,42 @@ def _today_ist_str() -> str:
     return _today_ist().strftime("%Y-%m-%d")
 
 
+def _vip_duration_label(days: int = VIP_DAYS) -> str:
+    if days == 365:
+        return "365 दिन (1 साल)"
+    if days == 90:
+        return "90 दिन (3 महीने)"
+    return f"{days} दिन"
+
+
 def get_user_lang(user_id: int) -> str:
     return USER_LANG.get(user_id, "bi")
 
 
 def _q_sig(q: dict) -> str:
     return str(q.get("question_en") or q.get("question", "")).strip().lower()[:140]
+
+
+def _register_sent_question(q: dict) -> str:
+    global _Q_TOKEN_COUNTER
+    _Q_TOKEN_COUNTER += 1
+    qid = str(_Q_TOKEN_COUNTER)
+    SENT_QUESTION_MAP[qid] = q
+    # Keep memory bounded (~2500 latest polls)
+    if len(SENT_QUESTION_MAP) > 2500:
+        oldest_key = next(iter(SENT_QUESTION_MAP))
+        SENT_QUESTION_MAP.pop(oldest_key, None)
+    return qid
+
+
+def _purge_blocked_from_memory():
+    global QUESTIONS
+    if not BLOCKED_SIGS:
+        return
+    before = len(QUESTIONS)
+    QUESTIONS = [q for q in QUESTIONS if _q_sig(q) not in BLOCKED_SIGS]
+    if len(QUESTIONS) != before:
+        save_bank(QUESTIONS, QUESTIONS_FILE, overwrite=True)
 
 
 # -------------------- VIP & DAILY QUOTA HELPERS --------------------
@@ -223,7 +272,6 @@ def increment_daily_usage(user_id: int, amount: int = 1) -> int:
 
 
 def check_free_quota(user_id: int) -> Tuple[bool, int]:
-    """Returns (allowed, remaining_free_today)."""
     if not VIP_ENABLED or is_vip_user(user_id):
         return True, 999999
     used = get_daily_used(user_id)
@@ -241,9 +289,9 @@ def _vip_offer_text(limit_reached: bool = False) -> str:
         f"{header}"
         f"अनलिमिटेड तैयारी के लिए *VIP Pass* एक्टिवेट करें:\n"
         f"• 💰 शुल्क: *₹{VIP_PRICE} केवल*\n"
-        f"• ⏳ वैधता: *{VIP_DAYS} दिन (3 महीने)*\n"
-        f"• ✅ सभी 21 विषयों में Unlimited Bilingual MCQs\n"
-        f"• ✅ Unlimited DM Mock Tests & Priority Updates\n\n"
+        f"• ⏳ वैधता: *{_vip_duration_label(VIP_DAYS)}*\n"
+        f"• ✅ सभी Civil + Computer + UP GS में Unlimited Bilingual MCQs\n"
+        f"• ✅ Unlimited Daily (25Q) & Full Grand Mock Tests (100Q)\n\n"
         f"💳 *UPI Payment ID:* `{UPI_ID}`\n\n"
         f"📌 *एक्टिवेशन प्रक्रिया (1 मिनट):*\n"
         f"1. ऊपर दी गई UPI ID पर *₹{VIP_PRICE}* पेमेंट करें।\n"
@@ -255,9 +303,7 @@ def _vip_offer_text(limit_reached: bool = False) -> str:
 
 def _vip_offer_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("💳 पेमेंट स्क्रीनशॉट कैसे भेजें?", callback_data="vip_howto")],
-        ]
+        [[InlineKeyboardButton("💳 पेमेंट स्क्रीनशॉट कैसे भेजें?", callback_data="vip_howto")]]
     )
 
 
@@ -304,13 +350,53 @@ async def sync_load_vips() -> int:
     return 0
 
 
+async def sync_load_blocked() -> int:
+    if not SHEET_URL.startswith("http"):
+        return 0
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{SHEET_URL}?action=get_blocked", timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    items = data.get("blocked", []) if isinstance(data, dict) else []
+                    for s in items:
+                        cleaned = str(s or "").strip().lower()
+                        if cleaned:
+                            BLOCKED_SIGS.add(cleaned)
+                    _purge_blocked_from_memory()
+                    logger.info(f"Google Sheet (Blocked_Questions) से {len(BLOCKED_SIGS)} ब्लॉक सवाल लोड हुए।")
+                    return len(BLOCKED_SIGS)
+    except Exception as e:
+        logger.warning(f"Blocked Sheet Load Error: {e}")
+    return 0
+
+
+async def sync_block_question_to_sheet(sig: str, subject: str, question_text: str, reported_by: str):
+    BLOCKED_SIGS.add(sig)
+    _purge_blocked_from_memory()
+    if not SHEET_URL.startswith("http"):
+        return
+    try:
+        params = {
+            "action": "block_question",
+            "sig": sig,
+            "subject": subject,
+            "question": question_text[:240],
+            "reported_by": reported_by[:80],
+        }
+        async with aiohttp.ClientSession() as session:
+            async with session.get(SHEET_URL, params=params, timeout=10) as _:
+                pass
+    except Exception as e:
+        logger.warning(f"Block Sheet Sync Error: {e}")
+
+
 async def sync_add_vip_to_sheet(
     user_id: int,
     name: str,
     days: int = VIP_DAYS,
     notes: str = "UPI Verified",
 ) -> str:
-    """Extends from current expiry if already active VIP, else from today IST. Syncs to VIP_Users sheet."""
     base_date = _today_ist()
     if is_vip_user(user_id) and not is_admin(user_id):
         cur_exp = VIP_CACHE.get(user_id, {}).get("expiry", "")
@@ -389,8 +475,11 @@ async def sync_update_user(user_id: int, name: str, add_correct: int, add_total:
         logger.warning(f"Sheet Update Error: {e}")
 
 
-def get_subjects_by_category(cat: str):
-    ordered = list(SUBJECTS_BY_CATEGORY.get(cat, []))
+def get_subjects_by_category(cat: str) -> List[str]:
+    if cat == "Non-Tech":
+        ordered = ["Computer Knowledge", "UP General Knowledge", "UP Current Affairs", "General Studies"]
+    else:
+        ordered = list(SUBJECTS_BY_CATEGORY.get(cat, []))
     existing_extra = sorted(
         list(
             set(
@@ -412,36 +501,54 @@ async def _silent_refill_subject(cat: str, subject: str, count: int = DEFAULT_BA
     if lock.locked():
         return
     async with lock:
+        avoid_list = QUESTIONS + [{"question_en": sig} for sig in BLOCKED_SIGS]
         new_items = await fetch_verified_subject_batch(
             category=cat,
             subject=subject,
             count=count,
-            existing_questions=QUESTIONS,
+            existing_questions=avoid_list,
         )
-        if new_items:
-            save_bank(new_items, QUESTIONS_FILE, overwrite=False)
-            QUESTIONS = load_questions_bank(QUESTIONS_FILE)
-            logger.info(f"Bank refilled: +{len(new_items)} items for [{cat} | {subject}] (Total: {len(QUESTIONS)})")
+        filtered = [q for q in new_items if _q_sig(q) not in BLOCKED_SIGS]
+        if filtered:
+            save_bank(filtered, QUESTIONS_FILE, overwrite=False)
+            QUESTIONS = [q for q in load_questions_bank(QUESTIONS_FILE) if _q_sig(q) not in BLOCKED_SIGS]
+            logger.info(f"Bank refilled: +{len(filtered)} items for [{cat} | {subject}] (Total: {len(QUESTIONS)})")
 
 
 async def background_preloader():
+    """Preloads Civil, Computer, and UP GS & UP Current Affairs silently for fast start & full exam coverage."""
     await asyncio.sleep(3)
     logger.info("Background preloader started...")
-    all_pairs = []
-    for cat in ("Civil", "Non-Tech"):
-        for sub in SUBJECTS_BY_CATEGORY.get(cat, []):
-            all_pairs.append((cat, sub))
 
-    for cat, sub in all_pairs:
+    # Priority 1: Non-Tech exam buckets (Computer >= 16, UP GK >= 10, UP Current Affairs >= 10)
+    priority_targets = [
+        ("Non-Tech", COMPUTER_SUBJECT, PRELOAD_MIN_COMPUTER, 8),
+        ("Non-Tech", "UP General Knowledge", PRELOAD_MIN_UPGS, 8),
+        ("Non-Tech", "UP Current Affairs", PRELOAD_MIN_UPGS, 8),
+        ("Non-Tech", "General Studies", 6, 6),
+    ]
+    for cat, sub, target_min, batch_n in priority_targets:
+        attempts = 0
+        while attempts < 3:
+            cur = sum(1 for q in QUESTIONS if q.get("subject") == sub)
+            if cur >= target_min:
+                break
+            try:
+                await _silent_refill_subject(cat, sub, count=batch_n)
+            except Exception as e:
+                logger.warning(f"Preloader skipped [{cat} | {sub}]: {e}")
+            attempts += 1
+            await asyncio.sleep(PRELOAD_SLEEP_SEC)
+
+    # Priority 2: All 17 Civil subjects (17 * 5+ = 85+ Civil questions)
+    for sub in SUBJECTS_BY_CATEGORY.get("Civil", []):
         try:
-            current_cnt = sum(
-                1 for q in QUESTIONS if q.get("category", "Civil") == cat and q.get("subject") == sub
-            )
-            if current_cnt < PRELOAD_MIN_PER_SUBJECT:
-                await _silent_refill_subject(cat, sub, count=PRELOAD_BATCH_SIZE)
+            cur = sum(1 for q in QUESTIONS if q.get("category", "Civil") == "Civil" and q.get("subject") == sub)
+            if cur < PRELOAD_MIN_CIVIL:
+                await _silent_refill_subject("Civil", sub, count=PRELOAD_BATCH_SIZE)
                 await asyncio.sleep(PRELOAD_SLEEP_SEC)
         except Exception as e:
-            logger.warning(f"Preloader skipped [{cat} | {sub}]: {e}")
+            logger.warning(f"Preloader skipped [Civil | {sub}]: {e}")
             await asyncio.sleep(PRELOAD_SLEEP_SEC)
 
     logger.info(f"Background preloader completed. Active bank size: {len(QUESTIONS)}")
@@ -455,6 +562,80 @@ def _cleanup_file(path: Optional[str]):
             pass
 
 
+# -------------------- EXAM PAPER ASSEMBLER (EXACT SUBJECT QUOTAS) --------------------
+def _get_bucket_pools() -> Tuple[List[dict], List[dict], List[dict]]:
+    civil_pool = [
+        q for q in QUESTIONS
+        if q.get("category", "Civil") == "Civil" and _q_sig(q) not in BLOCKED_SIGS
+    ]
+    comp_pool = [
+        q for q in QUESTIONS
+        if q.get("subject") == COMPUTER_SUBJECT and _q_sig(q) not in BLOCKED_SIGS
+    ]
+    upgs_pool = [
+        q for q in QUESTIONS
+        if q.get("subject") in UP_GS_SUBJECTS and _q_sig(q) not in BLOCKED_SIGS
+    ]
+    return civil_pool, comp_pool, upgs_pool
+
+
+async def assemble_exam_paper(
+    civil_n: int,
+    comp_n: int,
+    upgs_n: int,
+) -> Tuple[List[dict], Dict[str, int]]:
+    """
+    Assembles a structured UPSSSC JE exam paper with exact counts:
+    - Civil Engineering
+    - Computer Knowledge
+    - UP GS & UP Current Affairs
+    Automatically tops up any short bucket before starting the test.
+    """
+    civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
+
+    # Top up Computer if short
+    tries = 0
+    while len(comp_pool) < comp_n and tries < 3:
+        need = min(10, max(6, comp_n - len(comp_pool) + 2))
+        await _silent_refill_subject("Non-Tech", COMPUTER_SUBJECT, count=need)
+        civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
+        tries += 1
+
+    # Top up UP GS & UP Current Affairs if short
+    up_cycle = ["UP General Knowledge", "UP Current Affairs", "General Studies"]
+    tries = 0
+    while len(upgs_pool) < upgs_n and tries < 4:
+        sub_pick = up_cycle[tries % len(up_cycle)]
+        need = min(10, max(6, upgs_n - len(upgs_pool) + 2))
+        await _silent_refill_subject("Non-Tech", sub_pick, count=need)
+        civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
+        tries += 1
+
+    # Top up Civil if short
+    civil_subs = list(SUBJECTS_BY_CATEGORY.get("Civil", []))
+    random.shuffle(civil_subs)
+    tries = 0
+    while len(civil_pool) < civil_n and tries < 8:
+        sub_pick = civil_subs[tries % len(civil_subs)]
+        need = min(12, max(8, civil_n - len(civil_pool)))
+        await _silent_refill_subject("Civil", sub_pick, count=need)
+        civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
+        tries += 1
+
+    picked_civil = random.sample(civil_pool, min(civil_n, len(civil_pool)))
+    picked_comp = random.sample(comp_pool, min(comp_n, len(comp_pool)))
+    picked_upgs = random.sample(upgs_pool, min(upgs_n, len(upgs_pool)))
+
+    paper = picked_civil + picked_comp + picked_upgs
+    counts = {
+        "civil": len(picked_civil),
+        "computer": len(picked_comp),
+        "upgs": len(picked_upgs),
+        "total": len(paper),
+    }
+    return paper, counts
+
+
 # -------------------- COMMANDS --------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -466,8 +647,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await update.message.reply_text(
             "👋 *The Professor Bot* सक्रिय है!\n"
-            "• ग्रुप में रोज़ रात *9:00 PM* पर Auto Live Test होगा।\n"
-            "• Subject-wise MCQ (Bilingual) और Rank Predictor के लिए मुझे प्राइवेट मैसेज (DM) करें।",
+            "• रोज़ रात *9:00 PM* — *Daily MCQ (25Q)*: 12 Civil + 5 Computer + 8 UP GS/CA (+1)\n"
+            "• हर रविवार शाम *7:00 PM* — *Sunday Grand Mock (100Q)*: 65 Civil + 15 Computer + 20 UP GS/CA (+1 / -0.25)\n"
+            "• Subject-wise MCQ (Bilingual) और Rank Predictor के लिए प्राइवेट मैसेज (DM) करें।",
             parse_mode="Markdown",
         )
         return
@@ -510,20 +692,20 @@ async def vip_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if ADMIN_ID != 0 and update.effective_user.id != ADMIN_ID:
         return
-    civil_cnt = sum(1 for q in QUESTIONS if q.get("category", "Civil") == "Civil")
-    nontech_cnt = len(QUESTIONS) - civil_cnt
+    civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
     loaded_subs = len(set(q.get("subject", "") for q in QUESTIONS if q.get("subject")))
-    total_subs = sum(len(v) for v in SUBJECTS_BY_CATEGORY.values())
     active_vips = sum(1 for uid in VIP_CACHE if is_vip_user(uid))
     await update.message.reply_text(
         f"📊 *Admin Dashboard*\n\n"
         f"👥 कुल रजिस्टर्ड छात्र: *{len(USER_CACHE)}*\n"
-        f"👑 सक्रिय VIP छात्र: *{active_vips}*\n"
+        f"👑 सक्रिय VIP छात्र: *{active_vips}* (₹{VIP_PRICE}/{VIP_DAYS}D)\n"
         f"🔒 VIP लॉक मोड: *{'ON' if VIP_ENABLED else 'OFF'}* (फ्री: {FREE_DAILY_LIMIT}/दिन)\n"
         f"📢 सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
-        f"📚 प्री-लोडेड विषय: *{loaded_subs}/{total_subs}*\n"
-        f"🏗️ Civil प्रश्न (स्टॉक): *{civil_cnt:,}*\n"
-        f"💻 Non-Tech प्रश्न (स्टॉक): *{nontech_cnt:,}*",
+        f"📚 प्री-लोडेड विषय: *{loaded_subs}*\n"
+        f"🏗️ Civil स्टॉक: *{len(civil_pool):,}*\n"
+        f"💻 Computer स्टॉक: *{len(comp_pool):,}*\n"
+        f"🗺️ UP GS & CA स्टॉक: *{len(upgs_pool):,}*\n"
+        f"🚫 ब्लॉक किए गए सवाल: *{len(BLOCKED_SIGS)}*",
         parse_mode="Markdown",
     )
 
@@ -542,7 +724,6 @@ async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # -------------------- ADMIN VIP MANAGEMENT COMMANDS --------------------
 async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usage: /addvip <user_id> [days]"""
     if not is_admin(update.effective_user.id):
         return
     if not context.args:
@@ -556,7 +737,7 @@ async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
         days = int(context.args[1].strip()) if len(context.args) > 1 else VIP_DAYS
         days = max(1, min(days, 3650))
     except ValueError:
-        await update.message.reply_text("❌ सही User ID और दिन लिखें। उदाहरण: `/addvip 123456789 90`", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ सही User ID और दिन लिखें। उदाहरण: `/addvip 123456789 {VIP_DAYS}`", parse_mode="Markdown")
         return
 
     target_name = USER_CACHE.get(target_uid, {}).get("name", f"User_{target_uid}")
@@ -567,6 +748,7 @@ async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id=target_uid,
             text=(
                 "🎉 *बधाई हो! आपका VIP Pass एक्टिवेट हो गया है!*\n\n"
+                f"• 💰 प्लान: *₹{VIP_PRICE} ({_vip_duration_label(days)})*\n"
                 f"• ⏳ वैधता (Valid Till): *{expiry}*\n"
                 "• ✅ अब आप बिना किसी दैनिक सीमा के अनलिमिटेड प्रश्न और मॉक टेस्ट हल कर सकते हैं।\n\n"
                 "🔥 अपनी तैयारी पूरे जोश से जारी रखें!"
@@ -579,13 +761,12 @@ async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"✅ VIP एक्टिवेट और `VIP_Users` शीट में सिंक हो गया!\n"
         f"• User ID: `{target_uid}` ({target_name})\n"
-        f"• वैधता: *{expiry}* ({days} दिन)",
+        f"• वैधता: *{expiry}* ({_vip_duration_label(days)})",
         parse_mode="Markdown",
     )
 
 
 async def admin_remove_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usage: /removevip <user_id>"""
     if not is_admin(update.effective_user.id):
         return
     if not context.args:
@@ -607,9 +788,7 @@ async def admin_remove_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_vip_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    active_items = [
-        (uid, info) for uid, info in VIP_CACHE.items() if is_vip_user(uid)
-    ]
+    active_items = [(uid, info) for uid, info in VIP_CACHE.items() if is_vip_user(uid)]
     if not active_items:
         await update.message.reply_text("👑 अभी कोई सक्रिय VIP छात्र नहीं है।")
         return
@@ -624,18 +803,18 @@ async def admin_sync_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
     active_cnt = await sync_load_vips()
+    blk_cnt = await sync_load_blocked()
     await update.message.reply_text(
-        f"🔄 `VIP_Users` Google Sheet से सिंक पूरा हुआ।\n👑 सक्रिय VIP छात्र: *{active_cnt}*",
+        f"🔄 Google Sheet सिंक पूरा हुआ।\n👑 सक्रिय VIP: *{active_cnt}* | 🚫 ब्लॉक सवाल: *{blk_cnt}*",
         parse_mode="Markdown",
     )
 
 
 async def admin_vip_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usage: /vipmode on  OR  /vipmode off"""
     global VIP_ENABLED
     if not is_admin(update.effective_user.id):
         return
-    arg = (context.args[0].strip().lower() if context.args else "")
+    arg = context.args[0].strip().lower() if context.args else ""
     if arg in ("on", "true", "1"):
         VIP_ENABLED = True
         await update.message.reply_text(f"🔒 VIP डेली लिमिट अब *ON* है ({FREE_DAILY_LIMIT} फ्री प्रश्न/दिन)।", parse_mode="Markdown")
@@ -649,7 +828,7 @@ async def admin_vip_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-# -------------------- MULTI-GROUP ADMIN CONTROLS --------------------
+# -------------------- MULTI-GROUP & TEST ADMIN CONTROLS --------------------
 async def admin_add_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
@@ -738,7 +917,7 @@ async def admin_list_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
-async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def _launch_admin_exam(update: Update, context: ContextTypes.DEFAULT_TYPE, spec: dict):
     if ADMIN_ID != 0 and update.effective_user.id != ADMIN_ID:
         await update.message.reply_text("⛔ यह कमांड केवल Admin के लिए है।")
         return
@@ -747,10 +926,10 @@ async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             target_id = int(context.args[0].strip())
             if LIVE_TESTS.get(target_id, {}).get("active"):
-                await update.message.reply_text(f"⚠️ ग्रुप `{target_id}` में पहले से Live Test चल रहा है!", parse_mode="Markdown")
+                await update.message.reply_text(f"⚠️ ग्रुप `{target_id}` में पहले से टेस्ट चल रहा है!", parse_mode="Markdown")
                 return
-            asyncio.create_task(run_live_test(target_id, context, num_q=15))
-            await update.message.reply_text(f"🚀 ग्रुप `{target_id}` में Live Test शुरू कर दिया गया।", parse_mode="Markdown")
+            asyncio.create_task(run_structured_exam(target_id, context, spec=spec, lang="bi"))
+            await update.message.reply_text(f"🚀 ग्रुप `{target_id}` में *{spec['title']}* शुरू कर दिया गया।", parse_mode="Markdown")
             return
         except ValueError:
             pass
@@ -761,25 +940,47 @@ async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⚠️ यह ग्रुप अभी बंद है। पहले `/addgroup` चलाकर इसे चालू करें।", parse_mode="Markdown")
             return
         if LIVE_TESTS.get(cid, {}).get("active"):
-            await update.message.reply_text("⚠️ इस ग्रुप में पहले से एक Live Test चल रहा है!")
+            await update.message.reply_text("⚠️ इस ग्रुप में पहले से एक टेस्ट चल रहा है!")
             return
-        asyncio.create_task(run_live_test(cid, context, num_q=15))
+        asyncio.create_task(run_structured_exam(cid, context, spec=spec, lang="bi"))
         return
 
     if not ACTIVE_GROUPS:
         cid = update.effective_chat.id
         if LIVE_TESTS.get(cid, {}).get("active"):
-            await update.message.reply_text("⚠️ पहले से एक Live Test चल रहा है!")
+            await update.message.reply_text("⚠️ पहले से एक टेस्ट चल रहा है!")
             return
-        asyncio.create_task(run_live_test(cid, context, num_q=15))
+        asyncio.create_task(run_structured_exam(cid, context, spec=spec, lang="bi"))
         return
 
     started = 0
     for gid in list(ACTIVE_GROUPS):
         if not LIVE_TESTS.get(gid, {}).get("active"):
-            asyncio.create_task(run_live_test(gid, context, num_q=15))
+            asyncio.create_task(run_structured_exam(gid, context, spec=spec, lang="bi"))
             started += 1
-    await update.message.reply_text(f"🚀 *{started}* सक्रिय ग्रुप में Live Test शुरू कर दिया गया है।", parse_mode="Markdown")
+    await update.message.reply_text(f"🚀 *{started}* सक्रिय ग्रुप में *{spec['title']}* शुरू कर दिया गया है।", parse_mode="Markdown")
+
+
+async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manually triggers Daily 25Q MCQ Test (12 Civil + 5 Computer + 8 UP GS/CA, +1 / 0)."""
+    await _launch_admin_exam(update, context, DAILY_MCQ_SPEC)
+
+
+async def admin_sundaytest(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manually triggers Sunday 100Q Grand Mock Test (65 Civil + 15 Computer + 20 UP GS/CA, +1 / -0.25)."""
+    await _launch_admin_exam(update, context, SUNDAY_MOCK_SPEC)
+
+
+async def stop_test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Stops an active Live/Mock test in DM (for user) or in a group (for Admin)."""
+    chat_id = update.effective_chat.id
+    if update.effective_chat.type != "private" and not is_admin(update.effective_user.id):
+        return
+    if LIVE_TESTS.get(chat_id, {}).get("active"):
+        LIVE_TESTS[chat_id]["stop_requested"] = True
+        await update.message.reply_text("🛑 टेस्ट रोकने का निर्देश मिल गया है—मौजूदा सवाल के बाद फाइनल स्कोरकार्ड आ जाएगा।")
+    else:
+        await update.message.reply_text("ℹ️ अभी कोई लाइव/मॉक टेस्ट नहीं चल रहा है।")
 
 
 async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -806,7 +1007,6 @@ async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_payment_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Receives UPI payment screenshot from students in DM and forwards to Admin with 1-click Approve/Reject."""
     if not update.message or not update.message.photo:
         return
     if update.effective_chat.type != "private":
@@ -834,7 +1034,7 @@ async def handle_payment_screenshot(update: Update, context: ContextTypes.DEFAUL
         "💳 *नया VIP पेमेंट स्क्रीनशॉट प्राप्त हुआ!*\n\n"
         f"👤 नाम: *{user.first_name}* ({uname})\n"
         f"🆔 User ID: `{user.id}`\n"
-        f"💰 प्लान: *₹{VIP_PRICE} / {VIP_DAYS} दिन*\n"
+        f"💰 प्लान: *₹{VIP_PRICE} / {_vip_duration_label(VIP_DAYS)}*\n"
         + (f"📝 नोट/UTR: `{user_cap}`\n" if user_cap else "")
         + "\nनीचे एक क्लिक में अप्रूव या रिजेक्ट करें:"
     )
@@ -876,7 +1076,6 @@ async def handle_payment_screenshot(update: Update, context: ContextTypes.DEFAUL
 
 
 async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Silent admin-only PDF upload in private DM (ignored for regular users)."""
     global QUESTIONS
     if not update.message or not update.message.document:
         return
@@ -910,16 +1109,18 @@ async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         await tg_file.download_to_drive(custom_path=local_path)
+        avoid_list = QUESTIONS + [{"question_en": sig} for sig in BLOCKED_SIGS]
         items, msg = await fetch_verified_pdf_batch(
             pdf_path=local_path,
             count=count,
             subject_hint=subject_hint,
             category=category,
-            existing_questions=QUESTIONS,
+            existing_questions=avoid_list,
         )
-        added = save_bank(items, QUESTIONS_FILE, overwrite=False)
+        filtered = [q for q in items if _q_sig(q) not in BLOCKED_SIGS]
+        added = save_bank(filtered, QUESTIONS_FILE, overwrite=False)
         if added > 0:
-            QUESTIONS = load_questions_bank(QUESTIONS_FILE)
+            QUESTIONS = [q for q in load_questions_bank(QUESTIONS_FILE) if _q_sig(q) not in BLOCKED_SIGS]
         await status.edit_text(
             f"✅ बैंक अपडेट: *{added}* नए बाइलिंगुअल प्रश्न जोड़े गए ({category} • {subject_hint})। नोट: {msg}",
             parse_mode="Markdown",
@@ -937,18 +1138,9 @@ def _build_stream_keyboard(user_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🏗️ Civil Engineering (17 Subjects)", callback_data="cat_Civil")],
         [InlineKeyboardButton("💻 Computer & UP GS (Non-Tech)", callback_data="cat_Non-Tech")],
         [
-            InlineKeyboardButton(
-                f"{'✅ ' if cur == 'bi' else ''}🌐 Bilingual",
-                callback_data="lang_bi",
-            ),
-            InlineKeyboardButton(
-                f"{'✅ ' if cur == 'hi' else ''}🇮🇳 हिंदी",
-                callback_data="lang_hi",
-            ),
-            InlineKeyboardButton(
-                f"{'✅ ' if cur == 'en' else ''}🇬🇧 English",
-                callback_data="lang_en",
-            ),
+            InlineKeyboardButton(f"{'✅ ' if cur == 'bi' else ''}🌐 Bilingual", callback_data="lang_bi"),
+            InlineKeyboardButton(f"{'✅ ' if cur == 'hi' else ''}🇮🇳 हिंदी", callback_data="lang_hi"),
+            InlineKeyboardButton(f"{'✅ ' if cur == 'en' else ''}🇬🇧 English", callback_data="lang_en"),
         ],
     ]
     return InlineKeyboardMarkup(buttons)
@@ -977,20 +1169,23 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif text == "📝 Live / Mock Test":
-        allowed, _ = check_free_quota(user.id)
-        if not allowed:
-            await update.message.reply_text(
-                _vip_offer_text(limit_reached=True),
-                reply_markup=_vip_offer_markup(),
-                parse_mode="Markdown",
-            )
-            return
         if LIVE_TESTS.get(chat_id, {}).get("active"):
-            await update.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है!")
+            await update.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है! रोकने के लिए `/stoptest` भेजें।", parse_mode="Markdown")
             return
-        if VIP_ENABLED and not is_vip_user(user.id):
-            increment_daily_usage(user.id, amount=10)
-        asyncio.create_task(run_live_test(chat_id, context, num_q=10, lang=get_user_lang(user.id)))
+        mock_kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("⚡ Daily Pattern MCQ (25Q | +1 / 0)", callback_data="dm_mock_daily")],
+                [InlineKeyboardButton("🔥 Sunday Grand Mock (100Q | +1 / -0.25)", callback_data="dm_mock_sunday")],
+            ]
+        )
+        await update.message.reply_text(
+            "📝 *Mock Test पैटर्न चुनें:*\n\n"
+            "• *Daily Pattern (25Q):* 12 Civil + 5 Computer + 8 UP GS/CA (+1 प्रति सही)\n"
+            "• *Grand Mock (100Q):* 65 Civil + 15 Computer + 20 UP GS/CA (+1 सही | -0.25 गलत)\n\n"
+            "⏰ _ग्रुप शेड्यूल: रोज़ रात 9:00 PM (25Q) एवं हर रविवार शाम 7:00 PM (100Q)_",
+            reply_markup=mock_kb,
+            parse_mode="Markdown",
+        )
 
     elif text == "🏆 Leaderboard":
         if not USER_CACHE:
@@ -1021,7 +1216,7 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             rem = max(0, FREE_DAILY_LIMIT - used)
             plan_line = f"🆓 आज का फ्री कोटा: *{rem}/{FREE_DAILY_LIMIT} प्रश्न शेष*"
             kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton(f"👑 VIP Pass लें (₹{VIP_PRICE} / 3 महीने)", callback_data="vip_open")]]
+                [[InlineKeyboardButton(f"👑 VIP Pass लें (₹{VIP_PRICE} / {_vip_duration_label(VIP_DAYS)})", callback_data="vip_open")]]
             )
 
         msg = (
@@ -1047,27 +1242,189 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(msg, parse_mode="Markdown")
 
+    elif text == "👑 VIP Pass":
+        await vip_info_command(update, context)
+
     elif text == "ℹ️ About":
         msg = (
             "ℹ️ *The Professor — UPSSSC JE Civil Bot*\n\n"
             "🎯 *मिशन:* आगामी UPSSSC JE Civil भर्ती के लिए स्तरीय और नियमित अभ्यास।\n"
-            "📚 *फीचर्स:*\n"
+            "📚 *शेड्यूल व फीचर्स:*\n"
             "• संपूर्ण UPSSSC JE Civil + Computer + UP GS (Bilingual) Quiz Polls\n"
-            "• Auto-Timer Live Test (+1 / -0.25 Marking)\n"
+            "• रोज़ रात *9:00 PM* — Daily MCQ (25Q: 12 Civil + 5 Computer + 8 UP GS/CA)\n"
+            "• हर रविवार शाम *7:00 PM* — Grand Mock (100Q: 65 Civil + 15 Computer + 20 UP GS/CA, +1/-0.25)\n"
             "• UPSSSC JE 4612 Rank & Department Predictor\n"
-            f"• 👑 VIP Pass: ₹{VIP_PRICE} में 3 महीने Unlimited एक्सेस (`/vip`)\n\n"
+            f"• 👑 VIP Pass: *₹{VIP_PRICE}* में *{_vip_duration_label(VIP_DAYS)}* Unlimited एक्सेस\n\n"
             f"👨‍💻 *Powered by JE LOBBY* ({SUPPORT_USERNAME})"
         )
         await update.message.reply_text(msg, parse_mode="Markdown")
 
 
-# -------------------- CALLBACKS (VIP, CATEGORY, LANGUAGE & SUBJECT QUIZ) --------------------
+# -------------------- CALLBACKS (VIP, REPORT, TERMINATE, MOCKS, SUBJECTS) --------------------
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global QUESTIONS
     query = update.callback_query
-    await query.answer()
     data = query.data
-    user_id = query.from_user.id
+    user = query.from_user
+    user_id = user.id
+
+    # ---- Report Question Button (Student -> Admin Alert) ----
+    if data.startswith("rep_"):
+        qid = data.replace("rep_", "")
+        q = SENT_QUESTION_MAP.get(qid)
+        if not q:
+            await query.answer("यह सवाल अब रिकॉर्ड में उपलब्ध नहीं है।", show_alert=True)
+            return
+        if (user_id, qid) in REPORTED_BY_USER:
+            await query.answer("आप इस सवाल को पहले ही रिपोर्ट कर चुके हैं।", show_alert=True)
+            return
+
+        REPORTED_BY_USER.add((user_id, qid))
+        await query.answer("✅ रिपोर्ट एडमिन को भेज दी गई है। धन्यवाद!", show_alert=True)
+
+        if ADMIN_ID != 0:
+            opts_en = q.get("options_en") or q.get("options") or ["", "", "", ""]
+            ans_idx = int(q.get("correct_id", 0))
+            ans_letter = ["A", "B", "C", "D"][ans_idx] if 0 <= ans_idx < 4 else "?"
+            uname = f"@{user.username}" if user.username else str(user_id)
+            report_text = (
+                "🚩 *गलत/अधूरे सवाल की रिपोर्ट मिली!*\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"👤 रिपोर्टर: *{user.first_name}* (`{uname}`)\n"
+                f"📘 विषय: *{q.get('category', 'Civil')} • {q.get('subject', '')}*\n\n"
+                f"❓ *EN:* {q.get('question_en') or q.get('question', '')}\n"
+                f"❓ *HI:* {q.get('question_hi', '')}\n\n"
+                f"A) {opts_en[0]}\nB) {opts_en[1]}\nC) {opts_en[2]}\nD) {opts_en[3]}\n\n"
+                f"✅ मार्क्ड उत्तर: *{ans_letter}*\n"
+                f"💡 व्याख्या: _{q.get('explanation_hi') or q.get('explanation', '')}_"
+            )
+            admin_kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🗑️ Delete & Block", callback_data=f"blk_yes_{qid}"),
+                        InlineKeyboardButton("✅ Ignore", callback_data=f"blk_no_{qid}"),
+                    ]
+                ]
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=report_text[:3900],
+                    reply_markup=admin_kb,
+                    parse_mode="Markdown",
+                )
+            except Exception as e:
+                logger.warning(f"Failed sending report to admin: {e}")
+        return
+
+    # ---- Admin Report Action: Delete & Block vs Ignore ----
+    if data.startswith("blk_yes_"):
+        await query.answer()
+        if not is_admin(user_id):
+            return
+        qid = data.replace("blk_yes_", "")
+        q = SENT_QUESTION_MAP.get(qid)
+        if not q:
+            await query.message.edit_text("⚠️ यह सवाल पहले ही हटाया जा चुका है।")
+            return
+        sig = _q_sig(q)
+        await sync_block_question_to_sheet(
+            sig=sig,
+            subject=str(q.get("subject", "")),
+            question_text=str(q.get("question_en") or q.get("question", "")),
+            reported_by="Student Report -> Admin Deleted",
+        )
+        try:
+            await query.message.edit_text(
+                f"🗑️ *सवाल डिलीट और ब्लॉक कर दिया गया!*\n\n"
+                f"• विषय: *{q.get('subject', '')}*\n"
+                f"• `Blocked_Questions` शीट में सिंक हो गया (अब यह दोबारा नहीं आएगा)।",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+        return
+
+    if data.startswith("blk_no_"):
+        await query.answer()
+        if not is_admin(user_id):
+            return
+        try:
+            await query.message.edit_text("✅ रिपोर्ट इग्नोर की गई — सवाल प्रश्न बैंक में सुरक्षित है।")
+        except Exception:
+            pass
+        return
+
+    await query.answer()
+
+    # ---- Terminate Subject Test Button ----
+    if data.startswith("end_sub_"):
+        payload = data.replace("end_sub_", "")
+        _, subject = payload.split("|", 1) if "|" in payload else ("Civil", payload)
+        sess = SUBJECT_SESSIONS.pop(user_id, None)
+        try:
+            await query.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+        if sess:
+            sub_name = sess.get("subject", subject)
+            total = int(sess.get("total", 0))
+            correct = int(sess.get("correct", 0))
+            wrong = int(sess.get("wrong", 0))
+        else:
+            sub_name, total, correct, wrong = subject, 0, 0, 0
+
+        acc = (correct / total * 100) if total > 0 else 0.0
+        net_score = correct * 1.0 - wrong * 0.25
+
+        report_msg = (
+            "🛑 *Subject Test Terminated — रिपोर्ट*\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"📘 विषय: *{sub_name}*\n"
+            f"📝 कुल हल किए गए प्रश्न: *{total}*\n"
+            f"✅ सही उत्तर: *{correct}*\n"
+            f"❌ गलत उत्तर: *{wrong}*\n"
+            f"🎯 एक्यूरेसी: *{acc:.1f}%*\n"
+            f"📊 नेट स्कोर (+1 / -0.25): *{net_score:.2f}*\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💡 _नया विषय शुरू करने के लिए नीचे '📚 Subject Wise MCQ' दबाएं।_"
+        )
+        await query.message.reply_text(report_msg, parse_mode="Markdown")
+        return
+
+    # ---- DM Mock Test Selection ----
+    if data in ("dm_mock_daily", "dm_mock_sunday"):
+        chat_id = query.message.chat_id
+        if LIVE_TESTS.get(chat_id, {}).get("active"):
+            await query.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है! रोकने के लिए `/stoptest` भेजें।", parse_mode="Markdown")
+            return
+
+        is_grand = data == "dm_mock_sunday"
+        if is_grand and VIP_ENABLED and not is_vip_user(user_id):
+            await query.message.reply_text(
+                "🔒 *100 प्रश्नों का Full Grand Mock Test (DM में)* केवल *VIP Pass* छात्रों के लिए है।\n"
+                "_(रविवार शाम 7:00 PM को ग्रुप में होने वाला लाइव Grand Mock सभी के लिए फ्री है!)_\n\n"
+                + _vip_offer_text(limit_reached=False),
+                reply_markup=_vip_offer_markup(),
+                parse_mode="Markdown",
+            )
+            return
+
+        allowed, _ = check_free_quota(user_id)
+        if not allowed:
+            await query.message.reply_text(
+                _vip_offer_text(limit_reached=True),
+                reply_markup=_vip_offer_markup(),
+                parse_mode="Markdown",
+            )
+            return
+
+        spec = SUNDAY_MOCK_SPEC if is_grand else DAILY_MCQ_SPEC
+        if VIP_ENABLED and not is_vip_user(user_id):
+            increment_daily_usage(user_id, amount=25)
+        asyncio.create_task(run_structured_exam(chat_id, context, spec=spec, lang=get_user_lang(user_id)))
+        return
 
     # ---- VIP Callbacks ----
     if data == "vip_open":
@@ -1083,7 +1440,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📸 *स्क्रीनशॉट भेजने का तरीका:*\n"
             f"1. `{UPI_ID}` पर *₹{VIP_PRICE}* पेमेंट करें।\n"
             "2. नीचे अटैचमेंट (📎) आइकन दबाकर पेमेंट का स्क्रीनशॉट (Photo) चुनें और सीधे यहाँ भेज दें।\n"
-            "3. वेरिफिकेशन होते ही आपका VIP पास चालू हो जाएगा!",
+            "3. वेरिफिकेशन होते ही आपका 1 साल (365 दिन) का VIP पास चालू हो जाएगा!",
             parse_mode="Markdown",
         )
         return
@@ -1100,9 +1457,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 chat_id=target_uid,
                 text=(
                     "🎉 *बधाई हो! आपका VIP Pass एक्टिवेट हो गया है!*\n\n"
-                    f"• 💰 प्लान: *₹{VIP_PRICE} ({VIP_DAYS} दिन)*\n"
+                    f"• 💰 प्लान: *₹{VIP_PRICE} ({_vip_duration_label(VIP_DAYS)})*\n"
                     f"• ⏳ वैधता (Valid Till): *{expiry}*\n"
-                    "• ✅ अब आप बिना किसी लिमिट के अनलिमिटेड MCQs और Mock Tests हल कर सकते हैं।\n\n"
+                    "• ✅ अब आप बिना किसी लिमिट के अनलिमिटेड MCQs और 100Q Grand Mock Tests हल कर सकते हैं।\n\n"
                     "🔥 अपनी तैयारी पूरे जोश से जारी रखें!"
                 ),
                 parse_mode="Markdown",
@@ -1115,7 +1472,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 caption=(
                     f"✅ *VIP APPROVED & SYNCED TO GOOGLE SHEET*\n"
                     f"👤 {target_name} (`{target_uid}`)\n"
-                    f"⏳ Valid Till: *{expiry}*"
+                    f"⏳ Valid Till: *{expiry}* ({_vip_duration_label(VIP_DAYS)})"
                 ),
                 parse_mode="Markdown",
             )
@@ -1185,7 +1542,6 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data.startswith("sub_"):
-        # Daily free quota check (only in DM; admins & VIPs get unlimited)
         allowed, _ = check_free_quota(user_id)
         if not allowed:
             await query.message.reply_text(
@@ -1198,10 +1554,24 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         payload = data.replace("sub_", "")
         cat, subject = payload.split("|", 1)
 
+        # Initialize or keep active subject session
+        cur_sess = SUBJECT_SESSIONS.get(user_id)
+        if not cur_sess or cur_sess.get("subject") != subject:
+            SUBJECT_SESSIONS[user_id] = {
+                "cat": cat,
+                "subject": subject,
+                "correct": 0,
+                "wrong": 0,
+                "total": 0,
+                "active": True,
+            }
+
         seen_set = USER_SEEN.setdefault(user_id, set())
         pool = [
             q for q in QUESTIONS
-            if q.get("category", "Civil") == cat and q.get("subject") == subject
+            if q.get("category", "Civil") == cat
+            and q.get("subject") == subject
+            and _q_sig(q) not in BLOCKED_SIGS
         ]
         unseen_pool = [q for q in pool if _q_sig(q) not in seen_set]
 
@@ -1214,7 +1584,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             pool = [
                 q for q in QUESTIONS
-                if q.get("category", "Civil") == cat and q.get("subject") == subject
+                if q.get("category", "Civil") == cat
+                and q.get("subject") == subject
+                and _q_sig(q) not in BLOCKED_SIGS
             ]
             unseen_pool = [q for q in pool if _q_sig(q) not in seen_set]
 
@@ -1234,11 +1606,19 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if VIP_ENABLED and not is_vip_user(user_id):
             increment_daily_usage(user_id, amount=1)
 
+        qid = _register_sent_question(q)
         lang = get_user_lang(user_id)
         q_text, opts, exp = format_poll_content(q, lang=lang, prefix=f"[{subject}] ")
 
-        next_btn = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("➡️ अगला सवाल (Next MCQ)", callback_data=f"sub_{cat}|{subject}")]]
+        # Next MCQ + Report Question + End/Terminate Subject Test
+        controls_kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("➡️ अगला सवाल (Next MCQ)", callback_data=f"sub_{cat}|{subject}")],
+                [
+                    InlineKeyboardButton("🚩 Report", callback_data=f"rep_{qid}"),
+                    InlineKeyboardButton("🛑 End Test", callback_data=f"end_sub_{cat}|{subject}"),
+                ],
+            ]
         )
         sent_poll = await query.message.reply_poll(
             question=q_text,
@@ -1247,55 +1627,93 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             correct_option_id=int(q["correct_id"]),
             explanation=exp,
             is_anonymous=False,
-            reply_markup=next_btn,
+            reply_markup=controls_kb,
         )
         ACTIVE_POLLS[sent_poll.poll.id] = {
             "correct_id": int(q["correct_id"]),
             "chat_id": query.message.chat_id,
             "is_live": False,
+            "user_id": user_id,
+            "subject": subject,
         }
 
 
-# -------------------- LIVE TEST ENGINE --------------------
-async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, num_q: int = 15, lang: str = "bi"):
-    global QUESTIONS
-    LIVE_TESTS[chat_id] = {"scores": {}, "active": True}
+# -------------------- STRUCTURED DAILY (25Q) & SUNDAY GRAND MOCK (100Q) ENGINE --------------------
+async def run_structured_exam(
+    chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+    spec: dict,
+    lang: str = "bi",
+):
+    neg_mark = float(spec.get("neg_mark", 0.0))
+    title = str(spec.get("title", "UPSSSC JE LIVE TEST"))
+    LIVE_TESTS[chat_id] = {
+        "scores": {},
+        "active": True,
+        "neg_mark": neg_mark,
+        "stop_requested": False,
+        "title": title,
+    }
 
     try:
-        if len(QUESTIONS) < num_q:
-            wait_msg = await context.bot.send_message(chat_id=chat_id, text="⏳ टेस्ट पेपर तैयार हो रहा है...")
-            picks = random.sample(SUBJECTS_BY_CATEGORY["Civil"], k=min(3, len(SUBJECTS_BY_CATEGORY["Civil"])))
-            for sub in picks:
-                await _silent_refill_subject("Civil", sub, count=max(6, num_q // 2))
-            try:
-                await wait_msg.delete()
-            except Exception:
-                pass
+        wait_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"⏳ *{title}* का प्रश्न पत्र तैयार हो रहा है...",
+            parse_mode="Markdown",
+        )
+        test_qs, counts = await assemble_exam_paper(
+            civil_n=int(spec["civil"]),
+            comp_n=int(spec["computer"]),
+            upgs_n=int(spec["upgs"]),
+        )
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
 
-        if not QUESTIONS:
-            await context.bot.send_message(chat_id=chat_id, text="⚠️ अभी टेस्ट पेपर लोड नहीं हो सका, कृपया थोड़ी देर बाद प्रयास करें।")
+        if not test_qs:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⚠️ अभी टेस्ट पेपर लोड नहीं हो सका, कृपया थोड़ी देर बाद प्रयास करें।",
+            )
             return
 
-        test_qs = random.sample(QUESTIONS, min(num_q, len(QUESTIONS)))
+        marking_line = (
+            "📊 मार्किंग: *+1 सही | -0.25 गलत*"
+            if neg_mark > 0
+            else "📊 मार्किंग: *+1 प्रति सही उत्तर (कोई नेगेटिव मार्किंग नहीं)*"
+        )
 
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
-                "🚨 *UPSSSC JE LIVE TEST शुरू हो रहा है!*\n\n"
-                f"📌 कुल प्रश्न: *{len(test_qs)}* (सभी विषयों से मिक्स • Bilingual)\n"
+                f"🚨 *UPSSSC JE — {title} शुरू हो रहा है!*\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"📌 कुल प्रश्न: *{counts['total']}* (Bilingual)\n"
+                f"• 🏗️ Civil Engineering: *{counts['civil']}*\n"
+                f"• 💻 Computer Knowledge: *{counts['computer']}*\n"
+                f"• 🗺️ UP GS & UP Current Affairs: *{counts['upgs']}*\n"
                 "⏱️ समय प्रति प्रश्न: *25 सेकंड*\n"
-                "📊 मार्किंग: *+1 सही | -0.25 गलत*\n\n"
+                f"{marking_line}\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
                 "तैयार हो जाइए... पहला प्रश्न 5 सेकंड में!"
             ),
             parse_mode="Markdown",
         )
         await asyncio.sleep(5)
 
+        asked_count = 0
         for idx, q in enumerate(test_qs, 1):
+            if LIVE_TESTS.get(chat_id, {}).get("stop_requested"):
+                break
+            qid = _register_sent_question(q)
             q_text, opts, exp = format_poll_content(
                 q,
                 lang=lang,
                 prefix=f"Q{idx}/{len(test_qs)} [{q['subject']}]: ",
+            )
+            rep_kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🚩 गलत सवाल रिपोर्ट करें", callback_data=f"rep_{qid}")]]
             )
             sent_poll = await context.bot.send_poll(
                 chat_id=chat_id,
@@ -1306,34 +1724,45 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, num_q:
                 explanation=exp,
                 open_period=25,
                 is_anonymous=False,
+                reply_markup=rep_kb,
             )
             ACTIVE_POLLS[sent_poll.poll.id] = {
                 "correct_id": int(q["correct_id"]),
                 "chat_id": chat_id,
                 "is_live": True,
+                "user_id": 0,
+                "subject": q.get("subject", ""),
             }
+            asked_count += 1
             await asyncio.sleep(27)
 
         scores = LIVE_TESTS[chat_id]["scores"]
+        stopped_note = " (बीच में समाप्त किया गया)" if LIVE_TESTS[chat_id].get("stop_requested") else ""
+
         if not scores:
             await context.bot.send_message(
-                chat_id=chat_id, text="⏱️ *Live Test समाप्त!* इस राउंड में कोई उत्तर दर्ज नहीं हुआ।", parse_mode="Markdown"
+                chat_id=chat_id,
+                text=f"⏱️ *{title} समाप्त{stopped_note}!* इस राउंड में कोई उत्तर दर्ज नहीं हुआ।",
+                parse_mode="Markdown",
             )
             return
 
         ranked = sorted(scores.values(), key=lambda x: x["score"], reverse=True)
         medals = ["🥇", "🥈", "🥉"]
-        res_lines = ["🏁 *LIVE TEST FINAL SCORECARD*\n"]
-        for i, u in enumerate(ranked[:15], 1):
+        res_lines = [f"🏁 *{title} — FINAL SCORECARD{stopped_note}*\n_(कुल प्रश्न: {asked_count})_\n"]
+        for i, u in enumerate(ranked[:20], 1):
             badge = medals[i - 1] if i <= 3 else f"{i}."
-            res_lines.append(f"{badge} *{u['name']}* — `{u['score']:.2f}` अंक")
+            res_lines.append(
+                f"{badge} *{u['name']}* — `{u['score']:.2f}` अंक (✅{u['correct']} | ❌{u['wrong']})"
+            )
 
         res_lines.append("\n🔥 _शानदार प्रयास! रोज़ प्रैक्टिस जारी रखें।_")
         await context.bot.send_message(chat_id=chat_id, text="\n".join(res_lines), parse_mode="Markdown")
     except Exception as e:
-        logger.warning(f"Live test error in chat {chat_id}: {e}")
+        logger.warning(f"Structured exam error in chat {chat_id}: {e}")
     finally:
         LIVE_TESTS[chat_id]["active"] = False
+        LIVE_TESTS[chat_id]["stop_requested"] = False
 
 
 async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1346,12 +1775,34 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
     poll_info = ACTIVE_POLLS[poll_id]
     is_correct = answer.option_ids[0] == poll_info["correct_id"]
 
+    # Sync overall progress to Google Sheet
     asyncio.create_task(sync_update_user(user.id, user.first_name, 1 if is_correct else 0, 1))
 
     chat_id = poll_info["chat_id"]
-    if poll_info["is_live"] and LIVE_TESTS.get(chat_id, {}).get("active"):
-        LIVE_TESTS[chat_id]["scores"].setdefault(user.id, {"name": user.first_name, "score": 0.0})
-        LIVE_TESTS[chat_id]["scores"][user.id]["score"] += 1.0 if is_correct else -0.25
+    if poll_info["is_live"]:
+        live_state = LIVE_TESTS.get(chat_id)
+        if live_state and live_state.get("active"):
+            neg = float(live_state.get("neg_mark", 0.0))
+            rec = live_state["scores"].setdefault(
+                user.id,
+                {"name": user.first_name, "score": 0.0, "correct": 0, "wrong": 0},
+            )
+            rec["name"] = user.first_name
+            if is_correct:
+                rec["score"] += 1.0
+                rec["correct"] += 1
+            else:
+                rec["score"] -= neg
+                rec["wrong"] += 1
+    else:
+        # Update Subject Test session report for this student
+        sess = SUBJECT_SESSIONS.get(user.id)
+        if sess and sess.get("active"):
+            sess["total"] += 1
+            if is_correct:
+                sess["correct"] += 1
+            else:
+                sess["wrong"] += 1
 
 
 # -------------------- UPSSSC JE 4612 RANK PREDICTOR --------------------
@@ -1445,15 +1896,26 @@ async def calculate_upsssc_rank(update: Update, raw_text: str):
     await update.message.reply_text(reply, reply_markup=btn, parse_mode="Markdown")
 
 
-# -------------------- SCHEDULED DAILY LIVE TEST & VIP SYNC --------------------
-async def scheduled_daily_test(context: ContextTypes.DEFAULT_TYPE):
+# -------------------- SCHEDULERS (DAILY 9 PM + SUNDAY 7 PM + VIP/BLOCK SYNC) --------------------
+async def scheduled_daily_mcq(context: ContextTypes.DEFAULT_TYPE):
+    """रोज़ रात 9:00 PM IST — 25 सवाल (12 Civil + 5 Computer + 8 UP GS/CA, +1 / 0)"""
     for gid in list(ACTIVE_GROUPS):
         if not LIVE_TESTS.get(gid, {}).get("active"):
-            asyncio.create_task(run_live_test(gid, context, num_q=15, lang="bi"))
+            asyncio.create_task(run_structured_exam(gid, context, spec=DAILY_MCQ_SPEC, lang="bi"))
 
 
-async def periodic_vip_sync(context: ContextTypes.DEFAULT_TYPE):
+async def scheduled_sunday_mock(context: ContextTypes.DEFAULT_TYPE):
+    """हर रविवार शाम 7:00 PM IST — 100 सवाल (65 Civil + 15 Computer + 20 UP GS/CA, +1 / -0.25)"""
+    if datetime.datetime.now(IST).weekday() != 6:  # 6 == Sunday in Python
+        return
+    for gid in list(ACTIVE_GROUPS):
+        if not LIVE_TESTS.get(gid, {}).get("active"):
+            asyncio.create_task(run_structured_exam(gid, context, spec=SUNDAY_MOCK_SPEC, lang="bi"))
+
+
+async def periodic_sheet_sync(context: ContextTypes.DEFAULT_TYPE):
     await sync_load_vips()
+    await sync_load_blocked()
 
 
 # -------------------- RENDER FREE HEALTH SERVER --------------------
@@ -1464,6 +1926,7 @@ async def health_check(request):
 async def main():
     await sync_load_leaderboard()
     await sync_load_vips()
+    await sync_load_blocked()
 
     app = ApplicationBuilder().token(TOKEN).build()
 
@@ -1480,6 +1943,10 @@ async def main():
     app.add_handler(CommandHandler("removegroup", admin_remove_group))
     app.add_handler(CommandHandler("groups", admin_list_groups))
     app.add_handler(CommandHandler("livetest", admin_livetest))
+    app.add_handler(CommandHandler("dailytest", admin_livetest))
+    app.add_handler(CommandHandler("sundaytest", admin_sundaytest))
+    app.add_handler(CommandHandler("grandtest", admin_sundaytest))
+    app.add_handler(CommandHandler("stoptest", stop_test_command))
     app.add_handler(CommandHandler("broadcast", admin_broadcast))
     app.add_handler(MessageHandler(filters.PHOTO, handle_payment_screenshot))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_admin_pdf))
@@ -1488,12 +1955,18 @@ async def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu))
 
     if app.job_queue:
+        # 1. रोज़ रात 9:00 PM IST — Daily 25Q MCQ
         app.job_queue.run_daily(
-            scheduled_daily_test,
+            scheduled_daily_mcq,
             time=datetime.time(hour=21, minute=0, tzinfo=IST),
         )
-        # हर 30 मिनट में Google Sheet के VIP_Users से ऑटो-सिंक (यदि आपने शीट में मैन्युअल बदलाव किया हो)
-        app.job_queue.run_repeating(periodic_vip_sync, interval=1800, first=1800)
+        # 2. हर रविवार शाम 7:00 PM IST — Sunday 100Q Grand Mock (weekday() == 6 guard inside)
+        app.job_queue.run_daily(
+            scheduled_sunday_mock,
+            time=datetime.time(hour=19, minute=0, tzinfo=IST),
+        )
+        # 3. हर 30 मिनट में VIP_Users और Blocked_Questions शीट से ऑटो-सिंक
+        app.job_queue.run_repeating(periodic_sheet_sync, interval=1800, first=1800)
 
     web_app = web.Application()
     web_app.router.add_get("/", health_check)
@@ -1509,7 +1982,7 @@ async def main():
     asyncio.create_task(background_preloader())
 
     logger.info(
-        f"Bot & Health Server live on port {PORT} | Active Groups: {sorted(ACTIVE_GROUPS)} | VIP Lock: {VIP_ENABLED}"
+        f"Bot & Health Server live on port {PORT} | Groups: {sorted(ACTIVE_GROUPS)} | VIP: ₹{VIP_PRICE}/{VIP_DAYS}D"
     )
     await asyncio.Event().wait()
 
