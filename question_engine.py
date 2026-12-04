@@ -3,14 +3,14 @@ import json
 import logging
 import asyncio
 from typing import Any, Dict, List, Optional, Tuple
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 
 logger = logging.getLogger("professor_q_engine")
 
-GENERATOR_MODEL = os.getenv("GEMINI_GENERATOR_MODEL", "gemini-2.5-flash")
-REVIEWER_MODEL = os.getenv("GEMINI_REVIEWER_MODEL", "gemini-2.5-flash")
+GENERATOR_MODEL = os.getenv("GEMINI_GENERATOR_MODEL", "gemini-3.5-flash-lite")
+REVIEWER_MODEL = os.getenv("GEMINI_REVIEWER_MODEL", "gemini-3.5-flash-lite")
 MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(25 * 1024 * 1024)))
 DEFAULT_BATCH_SIZE = int(os.getenv("BATCH_SIZE", "8"))
 MAX_BATCH_SIZE = int(os.getenv("MAX_BATCH_SIZE", "20"))
@@ -36,57 +36,35 @@ SUBJECTS_BY_CATEGORY = {
     ],
 }
 
+BAD_PLACEHOLDERS = {
+    "n/a",
+    "none",
+    "null",
+    "tbd",
+    "unknown",
+    "option a",
+    "option b",
+    "option c",
+    "option d",
+}
+
 
 class MCQOptions(BaseModel):
-    A: str = Field(..., min_length=1, max_length=95)
-    B: str = Field(..., min_length=1, max_length=95)
-    C: str = Field(..., min_length=1, max_length=95)
-    D: str = Field(..., min_length=1, max_length=95)
+    A: str
+    B: str
+    C: str
+    D: str
 
 
 class GeneratedMCQ(BaseModel):
-    question: str = Field(..., min_length=12, max_length=260)
+    question: str
     options: MCQOptions
-    correct_answer: str = Field(..., pattern="^[ABCD]$")
-    explanation: str = Field(..., min_length=10, max_length=190)
-    difficulty: str = Field(..., pattern="^(Easy|Moderate|Hard)$")
-    topic: str = Field(..., min_length=2, max_length=80)
-    source_page: Optional[int] = Field(default=None, ge=1)
-    question_type: str = Field(..., min_length=2, max_length=60)
-
-    @field_validator("question", "explanation", "topic", "question_type")
-    @classmethod
-    def clean_text(cls, v: str) -> str:
-        cleaned = " ".join(v.strip().split())
-        low = cleaned.lower()
-        bad = {"n/a", "none", "tbd", "unknown", "option a", "option b", "option c", "option d"}
-        if not cleaned or low in bad:
-            raise ValueError("Invalid placeholder text")
-        return cleaned
-
-    @field_validator("options")
-    @classmethod
-    def validate_options(cls, opts: MCQOptions) -> MCQOptions:
-        vals = [
-            " ".join(opts.A.strip().split()),
-            " ".join(opts.B.strip().split()),
-            " ".join(opts.C.strip().split()),
-            " ".join(opts.D.strip().split()),
-        ]
-        if len(set(x.lower() for x in vals)) < 4:
-            raise ValueError("Options must be four distinct values")
-        cleaned_vals = []
-        for x in vals:
-            for prefix in ("A)", "B)", "C)", "D)", "a)", "b)", "c)", "d)", "A.", "B.", "C.", "D."):
-                if x.startswith(prefix):
-                    x = x[len(prefix):].strip()
-            cleaned_vals.append(x)
-        return MCQOptions(
-            A=cleaned_vals[0],
-            B=cleaned_vals[1],
-            C=cleaned_vals[2],
-            D=cleaned_vals[3],
-        )
+    correct_answer: str
+    explanation: str
+    difficulty: str = "Moderate"
+    topic: str = ""
+    source_page: Optional[int] = None
+    question_type: str = "Conceptual"
 
 
 class QuestionBatchPayload(BaseModel):
@@ -94,9 +72,9 @@ class QuestionBatchPayload(BaseModel):
 
 
 class ReviewVerdict(BaseModel):
-    index: int = Field(..., ge=0)
+    index: int
     approved: bool
-    recalculated_correct_answer: Optional[str] = Field(default=None, pattern="^[ABCD]$")
+    recalculated_correct_answer: Optional[str] = None
 
 
 class ReviewBatchPayload(BaseModel):
@@ -121,13 +99,82 @@ async def _call_with_retry(func, *args, max_retries: int = 3, base_delay: float 
             err_str = str(e).lower()
             retryable = any(
                 k in err_str
-                for k in ("429", "resource_exhausted", "rate", "503", "500", "deadline", "timeout", "unavailable", "connection")
+                for k in (
+                    "429",
+                    "resource_exhausted",
+                    "rate",
+                    "503",
+                    "500",
+                    "deadline",
+                    "timeout",
+                    "unavailable",
+                    "connection",
+                )
             )
             logger.warning(f"Provider call attempt {attempt}/{max_retries} failed: {e}")
             if not retryable or attempt == max_retries:
                 break
             await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-    raise RuntimeError(f"Provider failed after {max_retries} attempts: {last_err}")
+    raise RuntimeError(f"Provider failed: {last_err}")
+
+
+def _clean_text(text: str) -> str:
+    return " ".join(str(text or "").strip().split())
+
+
+def _clean_option(text: str) -> str:
+    val = _clean_text(text)
+    for prefix in ("A)", "B)", "C)", "D)", "a)", "b)", "c)", "d)", "A.", "B.", "C.", "D."):
+        if val.startswith(prefix):
+            val = val[len(prefix):].strip()
+    return val[:95]
+
+
+def _sanitize_raw_items(items: List[GeneratedMCQ], existing_sigs: set) -> List[GeneratedMCQ]:
+    valid_items: List[GeneratedMCQ] = []
+    batch_sigs = set()
+
+    for q in items:
+        q_text = _clean_text(q.question)
+        exp_text = _clean_text(q.explanation)
+        ans = _clean_text(q.correct_answer).upper()[:1]
+        opts = [
+            _clean_option(q.options.A),
+            _clean_option(q.options.B),
+            _clean_option(q.options.C),
+            _clean_option(q.options.D),
+        ]
+
+        if len(q_text) < 10 or q_text.lower() in BAD_PLACEHOLDERS:
+            continue
+        if len(exp_text) < 5 or exp_text.lower() in BAD_PLACEHOLDERS:
+            continue
+        if ans not in {"A", "B", "C", "D"}:
+            continue
+        if any(not o or o.lower() in BAD_PLACEHOLDERS for o in opts):
+            continue
+        if len(set(o.lower() for o in opts)) < 4:
+            continue
+
+        sig = q_text.lower()[:140]
+        if sig in existing_sigs or sig in batch_sigs:
+            continue
+        batch_sigs.add(sig)
+
+        valid_items.append(
+            GeneratedMCQ(
+                question=q_text[:260],
+                options=MCQOptions(A=opts[0], B=opts[1], C=opts[2], D=opts[3]),
+                correct_answer=ans,
+                explanation=exp_text[:190],
+                difficulty=_clean_text(q.difficulty) or "Moderate",
+                topic=_clean_text(q.topic)[:80],
+                source_page=q.source_page if (q.source_page and q.source_page > 0) else None,
+                question_type=_clean_text(q.question_type)[:60] or "Conceptual",
+            )
+        )
+
+    return valid_items
 
 
 def _finalize_reviewed(
@@ -144,7 +191,9 @@ def _finalize_reviewed(
         verdict = verdict_map.get(idx)
         if not verdict or not verdict.approved:
             continue
-        ans_letter = verdict.recalculated_correct_answer or q.correct_answer
+
+        recalc = _clean_text(verdict.recalculated_correct_answer or "").upper()[:1]
+        ans_letter = recalc if recalc in letter_to_idx else q.correct_answer
         if ans_letter not in letter_to_idx:
             continue
 
@@ -161,7 +210,7 @@ def _finalize_reviewed(
                 "correct_id": letter_to_idx[ans_letter],
                 "explanation": q.explanation,
                 "difficulty": q.difficulty,
-                "topic": q.topic,
+                "topic": q.topic or subject,
                 "question_type": q.question_type,
             }
         )
@@ -207,11 +256,12 @@ Create {n} completely original, high-standard, exam-oriented MCQs matching UPSSS
 Include a healthy mix of Conceptual, Formula-based, Numerical, IS-Code / Standard Value, Statement-based, and Practical Application questions.
 
 STRICT RULES:
-1. Every question must be 100% self-contained, grammatically clean, and within 250 characters.
+1. Every question must be 100% self-contained, grammatically clean, and under 250 characters.
 2. Provide 4 concise, complete, distinct options (each under 90 characters). Do NOT include A)/B)/C)/D) prefixes or exam names/years inside options.
-3. For numericals, keep calculations clean and verify units/formulas accurately.
-4. Keep `explanation` crisp, clear, and under 185 characters (natural exam-style explanation; never mention AI or models).
-5. Set `source_page` to null.
+3. `correct_answer` must be a single letter: "A", "B", "C", or "D".
+4. For numericals, keep calculations clean and verify units/formulas accurately.
+5. Keep `explanation` crisp, clear, and under 185 characters (natural exam-style explanation; never mention AI or models).
+6. Set `source_page` to null.
 {avoid_block}
 """
 
@@ -231,10 +281,7 @@ STRICT RULES:
             return []
 
         batch = QuestionBatchPayload.model_validate_json(raw_text)
-        raw_items = [
-            q for q in batch.questions
-            if q.question.strip().lower()[:140] not in existing_sigs
-        ]
+        raw_items = _sanitize_raw_items(batch.questions, existing_sigs)
         if not raw_items:
             return []
 
@@ -254,8 +301,8 @@ STRICT RULES:
         review_prompt = f"""
 You are a strict independent engineering exam auditor.
 Verify each MCQ below for technical accuracy, IS code / standard correctness, complete options, single correct key, and exact numerical math.
-Reject (`approved: false`) any ambiguous, incomplete, wrong, or tricky-flawed item.
-If a numerical key is wrong but one option is exact, provide `recalculated_correct_answer`.
+Reject (`approved: false`) any ambiguous, incomplete, wrong, or flawed item.
+If a numerical key is wrong but one option is exact, provide `recalculated_correct_answer` ("A", "B", "C", or "D").
 
 Items:
 {json.dumps(audit_payload, ensure_ascii=False)}
@@ -328,8 +375,9 @@ Analyze the attached PDF carefully (concepts, formulas, tables, diagrams, numeri
 Create {n} complete, exam-grade MCQs for UPSSSC JE ({subject_hint}).
 Rules:
 1. Self-contained questions under 250 chars; 4 complete distinct options under 90 chars each (no A)/B) prefixes or exam/year tags in options).
-2. Crisp explanation under 185 chars. Verify all numerical calculations and units.
-3. Never invent facts not supported by the PDF.
+2. `correct_answer` must be a single letter: "A", "B", "C", or "D".
+3. Crisp explanation under 185 chars. Verify all numerical calculations and units.
+4. Never invent facts not supported by the PDF.
 """
         gen_resp = await _call_with_retry(
             client.models.generate_content,
@@ -346,12 +394,9 @@ Rules:
             return [], "कोई सवाल प्राप्त नहीं हुआ।"
 
         batch = QuestionBatchPayload.model_validate_json(raw_text)
-        raw_items = [
-            q for q in batch.questions
-            if q.question.strip().lower()[:140] not in existing_sigs
-        ]
+        raw_items = _sanitize_raw_items(batch.questions, existing_sigs)
         if not raw_items:
-            return [], "सभी सवाल पहले से मौजूद हैं।"
+            return [], "सभी सवाल पहले से मौजूद या अमान्य हैं।"
 
         await asyncio.sleep(RATE_LIMIT_DELAY_SEC)
 
