@@ -4,7 +4,7 @@ import random
 import asyncio
 import datetime
 import logging
-from typing import Optional, Set
+from typing import Optional, Set, Tuple
 import pytz
 import aiohttp
 from aiohttp import web
@@ -52,10 +52,18 @@ QUESTIONS_FILE = "questions.json"
 GROUPS_FILE = "active_groups.json"
 TMP_PDF_DIR = "/tmp/professor_docs"
 
-# Background Pre-Loader settings (prevents 10-second wait on first click)
+# Background Pre-Loader settings
 PRELOAD_MIN_PER_SUBJECT = int(os.getenv("PRELOAD_MIN_PER_SUBJECT", "4"))
 PRELOAD_BATCH_SIZE = int(os.getenv("PRELOAD_BATCH_SIZE", "6"))
 PRELOAD_SLEEP_SEC = float(os.getenv("PRELOAD_SLEEP_SEC", "6.0"))
+
+# VIP & Daily Free Quota Configuration (Override anytime from Render Env)
+VIP_ENABLED = os.getenv("VIP_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+FREE_DAILY_LIMIT = int(os.getenv("FREE_DAILY_LIMIT", "30"))
+VIP_PRICE = int(os.getenv("VIP_PRICE", "119"))
+VIP_DAYS = int(os.getenv("VIP_DAYS", "90"))
+UPI_ID = os.getenv("UPI_ID", "theprofessorst@ybl").strip()
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@theprofessorST").strip()
 # ================================================================================
 
 os.makedirs(TMP_PDF_DIR, exist_ok=True)
@@ -126,8 +134,10 @@ def load_questions_bank(path: str = QUESTIONS_FILE):
 QUESTIONS = load_questions_bank()
 
 USER_CACHE = {}        # {user_id: {"name": str, "correct": int, "total": int}}
+VIP_CACHE = {}         # {user_id: {"name": str, "plan": str, "expiry": "YYYY-MM-DD", "status": str}}
+DAILY_USAGE = {}       # {user_id: {"date": "YYYY-MM-DD", "count": int}}
 USER_SEEN = {}         # {user_id: set(question_signatures)}
-USER_LANG = {}         # {user_id: "bi" | "hi" | "en"}  (default "bi" = Bilingual)
+USER_LANG = {}         # {user_id: "bi" | "hi" | "en"}
 ACTIVE_POLLS = {}      # {poll_id: {"correct_id": int, "chat_id": int, "is_live": bool}}
 LIVE_TESTS = {}        # {chat_id: {"scores": {user_id: {"name": str, "score": float}}, "active": bool}}
 REFILL_LOCKS = {}      # {(cat, subject): asyncio.Lock()}
@@ -148,12 +158,107 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
 )
 
 
+def _today_ist() -> datetime.date:
+    return datetime.datetime.now(IST).date()
+
+
+def _today_ist_str() -> str:
+    return _today_ist().strftime("%Y-%m-%d")
+
+
 def get_user_lang(user_id: int) -> str:
     return USER_LANG.get(user_id, "bi")
 
 
 def _q_sig(q: dict) -> str:
     return str(q.get("question_en") or q.get("question", "")).strip().lower()[:140]
+
+
+# -------------------- VIP & DAILY QUOTA HELPERS --------------------
+def is_vip_user(user_id: int) -> bool:
+    if is_admin(user_id):
+        return True
+    info = VIP_CACHE.get(user_id)
+    if not info:
+        return False
+    status = str(info.get("status", "ACTIVE")).strip().upper()
+    if status != "ACTIVE":
+        return False
+    exp_str = str(info.get("expiry", "")).strip()
+    if not exp_str:
+        return False
+    try:
+        exp_date = datetime.date.fromisoformat(exp_str[:10])
+        return exp_date >= _today_ist()
+    except ValueError:
+        return False
+
+
+def get_vip_expiry_str(user_id: int) -> Optional[str]:
+    if is_admin(user_id):
+        return "Lifetime (Admin)"
+    info = VIP_CACHE.get(user_id)
+    if not info or not is_vip_user(user_id):
+        return None
+    return str(info.get("expiry", ""))[:10]
+
+
+def get_daily_used(user_id: int) -> int:
+    today = _today_ist_str()
+    rec = DAILY_USAGE.get(user_id)
+    if not rec or rec.get("date") != today:
+        DAILY_USAGE[user_id] = {"date": today, "count": 0}
+        return 0
+    return int(rec.get("count", 0))
+
+
+def increment_daily_usage(user_id: int, amount: int = 1) -> int:
+    today = _today_ist_str()
+    rec = DAILY_USAGE.get(user_id)
+    if not rec or rec.get("date") != today:
+        rec = {"date": today, "count": 0}
+        DAILY_USAGE[user_id] = rec
+    rec["count"] = int(rec.get("count", 0)) + amount
+    return rec["count"]
+
+
+def check_free_quota(user_id: int) -> Tuple[bool, int]:
+    """Returns (allowed, remaining_free_today)."""
+    if not VIP_ENABLED or is_vip_user(user_id):
+        return True, 999999
+    used = get_daily_used(user_id)
+    remaining = max(0, FREE_DAILY_LIMIT - used)
+    return remaining > 0, remaining
+
+
+def _vip_offer_text(limit_reached: bool = False) -> str:
+    header = (
+        f"🔒 *आज की फ्री लिमिट ({FREE_DAILY_LIMIT}/{FREE_DAILY_LIMIT} प्रश्न) पूरी हो गई है!*\n\n"
+        if limit_reached
+        else "👑 *The Professor — UPSSSC JE VIP Pass*\n\n"
+    )
+    return (
+        f"{header}"
+        f"अनलिमिटेड तैयारी के लिए *VIP Pass* एक्टिवेट करें:\n"
+        f"• 💰 शुल्क: *₹{VIP_PRICE} केवल*\n"
+        f"• ⏳ वैधता: *{VIP_DAYS} दिन (3 महीने)*\n"
+        f"• ✅ सभी 21 विषयों में Unlimited Bilingual MCQs\n"
+        f"• ✅ Unlimited DM Mock Tests & Priority Updates\n\n"
+        f"💳 *UPI Payment ID:* `{UPI_ID}`\n\n"
+        f"📌 *एक्टिवेशन प्रक्रिया (1 मिनट):*\n"
+        f"1. ऊपर दी गई UPI ID पर *₹{VIP_PRICE}* पेमेंट करें।\n"
+        f"2. पेमेंट का **स्क्रीनशॉट सीधे इसी बॉट चैट में भेज दें**।\n"
+        f"3. वेरिफिकेशन होते ही आपका VIP पास अपने-आप चालू हो जाएगा!\n\n"
+        f"💬 सहायता के लिए संपर्क: {SUPPORT_USERNAME}"
+    )
+
+
+def _vip_offer_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("💳 पेमेंट स्क्रीनशॉट कैसे भेजें?", callback_data="vip_howto")],
+        ]
+    )
 
 
 # -------------------- GOOGLE SHEET SYNC HELPERS --------------------
@@ -167,10 +272,98 @@ async def sync_load_leaderboard():
                     data = await resp.json(content_type=None)
                     if isinstance(data, dict):
                         for uid_str, info in data.items():
-                            USER_CACHE[int(uid_str)] = info
+                            try:
+                                USER_CACHE[int(uid_str)] = info
+                            except ValueError:
+                                continue
                         logger.info(f"Google Sheet से {len(USER_CACHE)} यूज़र्स का डेटा लोड हुआ।")
     except Exception as e:
         logger.warning(f"Sheet Load Error: {e}")
+
+
+async def sync_load_vips() -> int:
+    if not SHEET_URL.startswith("http"):
+        return 0
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{SHEET_URL}?action=get_vips", timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, dict):
+                        VIP_CACHE.clear()
+                        for uid_str, info in data.items():
+                            try:
+                                VIP_CACHE[int(uid_str)] = info
+                            except ValueError:
+                                continue
+                        active_cnt = sum(1 for uid in VIP_CACHE if is_vip_user(uid))
+                        logger.info(f"Google Sheet (VIP_Users) से {len(VIP_CACHE)} रिकॉर्ड लोड हुए ({active_cnt} सक्रिय)।")
+                        return active_cnt
+    except Exception as e:
+        logger.warning(f"VIP Sheet Load Error: {e}")
+    return 0
+
+
+async def sync_add_vip_to_sheet(
+    user_id: int,
+    name: str,
+    days: int = VIP_DAYS,
+    notes: str = "UPI Verified",
+) -> str:
+    """Extends from current expiry if already active VIP, else from today IST. Syncs to VIP_Users sheet."""
+    base_date = _today_ist()
+    if is_vip_user(user_id) and not is_admin(user_id):
+        cur_exp = VIP_CACHE.get(user_id, {}).get("expiry", "")
+        try:
+            parsed = datetime.date.fromisoformat(str(cur_exp)[:10])
+            if parsed > base_date:
+                base_date = parsed
+        except ValueError:
+            pass
+
+    new_expiry = (base_date + datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    plan_label = f"VIP {days}D"
+    VIP_CACHE[user_id] = {
+        "name": name,
+        "plan": plan_label,
+        "expiry": new_expiry,
+        "status": "ACTIVE",
+        "activated_on": _today_ist_str(),
+        "notes": notes,
+    }
+
+    if SHEET_URL.startswith("http"):
+        try:
+            params = {
+                "action": "add_vip",
+                "user_id": str(user_id),
+                "name": name,
+                "plan": plan_label,
+                "expiry": new_expiry,
+                "status": "ACTIVE",
+                "notes": notes,
+            }
+            async with aiohttp.ClientSession() as session:
+                async with session.get(SHEET_URL, params=params, timeout=10) as _:
+                    pass
+        except Exception as e:
+            logger.warning(f"VIP Sheet Add Error: {e}")
+
+    return new_expiry
+
+
+async def sync_remove_vip_from_sheet(user_id: int):
+    if user_id in VIP_CACHE:
+        VIP_CACHE[user_id]["status"] = "REVOKED"
+
+    if SHEET_URL.startswith("http"):
+        try:
+            params = {"action": "remove_vip", "user_id": str(user_id)}
+            async with aiohttp.ClientSession() as session:
+                async with session.get(SHEET_URL, params=params, timeout=10) as _:
+                    pass
+        except Exception as e:
+            logger.warning(f"VIP Sheet Remove Error: {e}")
 
 
 async def sync_update_user(user_id: int, name: str, add_correct: int, add_total: int):
@@ -232,10 +425,6 @@ async def _silent_refill_subject(cat: str, subject: str, count: int = DEFAULT_BA
 
 
 async def background_preloader():
-    """
-    Runs silently after startup so every Civil & Non-Tech subject already has
-    ready-to-serve verified bilingual questions before students click.
-    """
     await asyncio.sleep(3)
     logger.info("Background preloader started...")
     all_pairs = []
@@ -284,14 +473,38 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     cur_lang = LANG_LABELS[get_user_lang(user.id)]
+    vip_badge = "👑 *VIP Active*" if is_vip_user(user.id) else f"🆓 फ्री कोटा: *{FREE_DAILY_LIMIT} प्रश्न/दिन*"
     text = (
         f"🙏 नमस्ते *{user.first_name}*!\n\n"
         "*The Professor — UPSSSC JE Civil Preparation Bot* में आपका स्वागत है।\n"
         "📚 नया व वेरिफाइड *UPSSSC JE* प्रश्न बैंक (Civil + Computer + UP GS) सक्रिय है।\n"
-        f"🌐 वर्तमान भाषा मोड: *{cur_lang}*\n\n"
+        f"🌐 वर्तमान भाषा मोड: *{cur_lang}*\n"
+        f"🎟️ प्लान स्टेटस: {vip_badge}\n\n"
         "👇 नीचे दिए गए विकल्प चुनकर अपनी तैयारी शुरू करें:"
     )
     await update.message.reply_text(text, reply_markup=MAIN_KEYBOARD, parse_mode="Markdown")
+
+
+async def vip_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return
+    user = update.effective_user
+    if is_vip_user(user.id):
+        exp = get_vip_expiry_str(user.id)
+        await update.message.reply_text(
+            f"👑 *आपका VIP Pass सक्रिय है!*\n\n"
+            f"• छात्र: *{user.first_name}*\n"
+            f"• वैधता (Expiry): *{exp}*\n"
+            f"• स्टेटस: *Unlimited Access Active* ✅",
+            parse_mode="Markdown",
+        )
+        return
+
+    await update.message.reply_text(
+        _vip_offer_text(limit_reached=False),
+        reply_markup=_vip_offer_markup(),
+        parse_mode="Markdown",
+    )
 
 
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -301,9 +514,12 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     nontech_cnt = len(QUESTIONS) - civil_cnt
     loaded_subs = len(set(q.get("subject", "") for q in QUESTIONS if q.get("subject")))
     total_subs = sum(len(v) for v in SUBJECTS_BY_CATEGORY.values())
+    active_vips = sum(1 for uid in VIP_CACHE if is_vip_user(uid))
     await update.message.reply_text(
         f"📊 *Admin Dashboard*\n\n"
         f"👥 कुल रजिस्टर्ड छात्र: *{len(USER_CACHE)}*\n"
+        f"👑 सक्रिय VIP छात्र: *{active_vips}*\n"
+        f"🔒 VIP लॉक मोड: *{'ON' if VIP_ENABLED else 'OFF'}* (फ्री: {FREE_DAILY_LIMIT}/दिन)\n"
         f"📢 सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
         f"📚 प्री-लोडेड विषय: *{loaded_subs}/{total_subs}*\n"
         f"🏗️ Civil प्रश्न (स्टॉक): *{civil_cnt:,}*\n"
@@ -313,7 +529,6 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Hidden admin-only command (/sync) to clear old questions and restart background preload."""
     global QUESTIONS
     if not is_admin(update.effective_user.id):
         return
@@ -323,6 +538,115 @@ async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
     USER_SEEN.clear()
     asyncio.create_task(background_preloader())
     await update.message.reply_text("✅ पुराना स्टॉक साफ़ हो गया। बैकग्राउंड में सभी विषयों के नए बाइलिंगुअल प्रश्न लोड शुरू हो गए हैं।")
+
+
+# -------------------- ADMIN VIP MANAGEMENT COMMANDS --------------------
+async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /addvip <user_id> [days]"""
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            f"उपयोग: `/addvip <user_id> [days]`\nउदाहरण: `/addvip 123456789 {VIP_DAYS}`",
+            parse_mode="Markdown",
+        )
+        return
+    try:
+        target_uid = int(context.args[0].strip())
+        days = int(context.args[1].strip()) if len(context.args) > 1 else VIP_DAYS
+        days = max(1, min(days, 3650))
+    except ValueError:
+        await update.message.reply_text("❌ सही User ID और दिन लिखें। उदाहरण: `/addvip 123456789 90`", parse_mode="Markdown")
+        return
+
+    target_name = USER_CACHE.get(target_uid, {}).get("name", f"User_{target_uid}")
+    expiry = await sync_add_vip_to_sheet(target_uid, target_name, days=days, notes="Admin Manual")
+
+    try:
+        await context.bot.send_message(
+            chat_id=target_uid,
+            text=(
+                "🎉 *बधाई हो! आपका VIP Pass एक्टिवेट हो गया है!*\n\n"
+                f"• ⏳ वैधता (Valid Till): *{expiry}*\n"
+                "• ✅ अब आप बिना किसी दैनिक सीमा के अनलिमिटेड प्रश्न और मॉक टेस्ट हल कर सकते हैं।\n\n"
+                "🔥 अपनी तैयारी पूरे जोश से जारी रखें!"
+            ),
+            parse_mode="Markdown",
+        )
+    except Exception:
+        pass
+
+    await update.message.reply_text(
+        f"✅ VIP एक्टिवेट और `VIP_Users` शीट में सिंक हो गया!\n"
+        f"• User ID: `{target_uid}` ({target_name})\n"
+        f"• वैधता: *{expiry}* ({days} दिन)",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_remove_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /removevip <user_id>"""
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await update.message.reply_text("उपयोग: `/removevip <user_id>`", parse_mode="Markdown")
+        return
+    try:
+        target_uid = int(context.args[0].strip())
+    except ValueError:
+        await update.message.reply_text("❌ सही User ID लिखें।", parse_mode="Markdown")
+        return
+
+    await sync_remove_vip_from_sheet(target_uid)
+    await update.message.reply_text(
+        f"⛔ User `{target_uid}` का VIP स्टेटस *REVOKED* कर दिया गया और `VIP_Users` शीट में अपडेट हो गया।",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_vip_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    active_items = [
+        (uid, info) for uid, info in VIP_CACHE.items() if is_vip_user(uid)
+    ]
+    if not active_items:
+        await update.message.reply_text("👑 अभी कोई सक्रिय VIP छात्र नहीं है।")
+        return
+    active_items.sort(key=lambda pair: str(pair[1].get("expiry", "")))
+    lines = [f"👑 *सक्रिय VIP छात्र ({len(active_items)}):*\n"]
+    for idx, (uid, info) in enumerate(active_items[:40], 1):
+        lines.append(f"{idx}. *{info.get('name', 'Student')}* (`{uid}`) — Exp: `{info.get('expiry', '')}`")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def admin_sync_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    active_cnt = await sync_load_vips()
+    await update.message.reply_text(
+        f"🔄 `VIP_Users` Google Sheet से सिंक पूरा हुआ।\n👑 सक्रिय VIP छात्र: *{active_cnt}*",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_vip_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /vipmode on  OR  /vipmode off"""
+    global VIP_ENABLED
+    if not is_admin(update.effective_user.id):
+        return
+    arg = (context.args[0].strip().lower() if context.args else "")
+    if arg in ("on", "true", "1"):
+        VIP_ENABLED = True
+        await update.message.reply_text(f"🔒 VIP डेली लिमिट अब *ON* है ({FREE_DAILY_LIMIT} फ्री प्रश्न/दिन)।", parse_mode="Markdown")
+    elif arg in ("off", "false", "0"):
+        VIP_ENABLED = False
+        await update.message.reply_text("🔓 VIP डेली लिमिट अब *OFF* है (सभी छात्रों के लिए फ्री अनलिमिटेड)।", parse_mode="Markdown")
+    else:
+        await update.message.reply_text(
+            f"वर्तमान स्थिति: *{'ON' if VIP_ENABLED else 'OFF'}*\nबदलने के लिए लिखें: `/vipmode on` या `/vipmode off`",
+            parse_mode="Markdown",
+        )
 
 
 # -------------------- MULTI-GROUP ADMIN CONTROLS --------------------
@@ -481,6 +805,76 @@ async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ संदेश *{sent}* छात्रों को भेज दिया गया।", parse_mode="Markdown")
 
 
+async def handle_payment_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receives UPI payment screenshot from students in DM and forwards to Admin with 1-click Approve/Reject."""
+    if not update.message or not update.message.photo:
+        return
+    if update.effective_chat.type != "private":
+        return
+
+    user = update.effective_user
+    if is_admin(user.id):
+        return
+
+    if ADMIN_ID == 0:
+        await update.message.reply_text(
+            f"📩 कृपया अपना पेमेंट स्क्रीनशॉट और User ID (`{user.id}`) सीधे {SUPPORT_USERNAME} को भेजें।",
+            parse_mode="Markdown",
+        )
+        return
+
+    photo_file_id = update.message.photo[-1].file_id
+    user_cap = (update.message.caption or "").strip()
+    uname = f"@{user.username}" if user.username else "No Username"
+
+    USER_CACHE.setdefault(user.id, {"name": user.first_name, "correct": 0, "total": 0})
+    USER_CACHE[user.id]["name"] = user.first_name
+
+    admin_caption = (
+        "💳 *नया VIP पेमेंट स्क्रीनशॉट प्राप्त हुआ!*\n\n"
+        f"👤 नाम: *{user.first_name}* ({uname})\n"
+        f"🆔 User ID: `{user.id}`\n"
+        f"💰 प्लान: *₹{VIP_PRICE} / {VIP_DAYS} दिन*\n"
+        + (f"📝 नोट/UTR: `{user_cap}`\n" if user_cap else "")
+        + "\nनीचे एक क्लिक में अप्रूव या रिजेक्ट करें:"
+    )
+    approval_kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"✅ Approve VIP ({VIP_DAYS}D)",
+                    callback_data=f"vip_approve_{user.id}",
+                ),
+                InlineKeyboardButton(
+                    "❌ Reject",
+                    callback_data=f"vip_reject_{user.id}",
+                ),
+            ]
+        ]
+    )
+
+    try:
+        await context.bot.send_photo(
+            chat_id=ADMIN_ID,
+            photo=photo_file_id,
+            caption=admin_caption,
+            reply_markup=approval_kb,
+            parse_mode="Markdown",
+        )
+        await update.message.reply_text(
+            "✅ *आपका पेमेंट स्क्रीनशॉट प्राप्त हो गया है!*\n\n"
+            "एडमिन वेरिफिकेशन के बाद आपका *VIP Pass* कुछ ही मिनटों में अपने-आप एक्टिवेट हो जाएगा।\n"
+            f"अधिक सहायता के लिए: {SUPPORT_USERNAME}",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        logger.warning(f"Failed forwarding screenshot to admin: {e}")
+        await update.message.reply_text(
+            f"⚠️ स्क्रीनशॉट फॉरवर्ड करने में समस्या आई। कृपया सीधे {SUPPORT_USERNAME} को स्क्रीनशॉट व अपनी ID (`{user.id}`) भेजें।",
+            parse_mode="Markdown",
+        )
+
+
 async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Silent admin-only PDF upload in private DM (ignored for regular users)."""
     global QUESTIONS
@@ -583,9 +977,19 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif text == "📝 Live / Mock Test":
+        allowed, _ = check_free_quota(user.id)
+        if not allowed:
+            await update.message.reply_text(
+                _vip_offer_text(limit_reached=True),
+                reply_markup=_vip_offer_markup(),
+                parse_mode="Markdown",
+            )
+            return
         if LIVE_TESTS.get(chat_id, {}).get("active"):
             await update.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है!")
             return
+        if VIP_ENABLED and not is_vip_user(user.id):
+            increment_daily_usage(user.id, amount=10)
         asyncio.create_task(run_live_test(chat_id, context, num_q=10, lang=get_user_lang(user.id)))
 
     elif text == "🏆 Leaderboard":
@@ -609,14 +1013,26 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if acc >= 70
             else "💪 रोज़ाना प्रैक्टिस करें, स्कोर ज़रूर बढ़ेगा!"
         )
+        if is_vip_user(user.id):
+            plan_line = f"👑 प्लान: *VIP Active* (वैधता: `{get_vip_expiry_str(user.id)}`)"
+            kb = None
+        else:
+            used = get_daily_used(user.id)
+            rem = max(0, FREE_DAILY_LIMIT - used)
+            plan_line = f"🆓 आज का फ्री कोटा: *{rem}/{FREE_DAILY_LIMIT} प्रश्न शेष*"
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton(f"👑 VIP Pass लें (₹{VIP_PRICE} / 3 महीने)", callback_data="vip_open")]]
+            )
+
         msg = (
             f"📊 *आपकी प्रोग्रेस रिपोर्ट ({user.first_name})*\n\n"
             f"📝 कुल हल किए गए प्रश्न: *{stats['total']}*\n"
             f"✅ सही उत्तर: *{stats['correct']}*\n"
-            f"🎯 एक्यूरेसी: *{acc:.1f}%*\n\n"
+            f"🎯 एक्यूरेसी: *{acc:.1f}%*\n"
+            f"{plan_line}\n\n"
             f"_{motivation}_"
         )
-        await update.message.reply_text(msg, parse_mode="Markdown")
+        await update.message.reply_text(msg, reply_markup=kb, parse_mode="Markdown")
 
     elif text == "🎯 JE-4612 Rank Predictor":
         context.user_data["awaiting_rank_input"] = True
@@ -638,13 +1054,14 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "📚 *फीचर्स:*\n"
             "• संपूर्ण UPSSSC JE Civil + Computer + UP GS (Bilingual) Quiz Polls\n"
             "• Auto-Timer Live Test (+1 / -0.25 Marking)\n"
-            "• UPSSSC JE 4612 Rank & Department Predictor\n\n"
-            "👨‍💻 *Powered by JE LOBBY*"
+            "• UPSSSC JE 4612 Rank & Department Predictor\n"
+            f"• 👑 VIP Pass: ₹{VIP_PRICE} में 3 महीने Unlimited एक्सेस (`/vip`)\n\n"
+            f"👨‍💻 *Powered by JE LOBBY* ({SUPPORT_USERNAME})"
         )
         await update.message.reply_text(msg, parse_mode="Markdown")
 
 
-# -------------------- CALLBACKS (CATEGORY, LANGUAGE & SUBJECT QUIZ) --------------------
+# -------------------- CALLBACKS (VIP, CATEGORY, LANGUAGE & SUBJECT QUIZ) --------------------
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global QUESTIONS
     query = update.callback_query
@@ -652,6 +1069,86 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     user_id = query.from_user.id
 
+    # ---- VIP Callbacks ----
+    if data == "vip_open":
+        await query.message.reply_text(
+            _vip_offer_text(limit_reached=False),
+            reply_markup=_vip_offer_markup(),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "vip_howto":
+        await query.message.reply_text(
+            f"📸 *स्क्रीनशॉट भेजने का तरीका:*\n"
+            f"1. `{UPI_ID}` पर *₹{VIP_PRICE}* पेमेंट करें।\n"
+            "2. नीचे अटैचमेंट (📎) आइकन दबाकर पेमेंट का स्क्रीनशॉट (Photo) चुनें और सीधे यहाँ भेज दें।\n"
+            "3. वेरिफिकेशन होते ही आपका VIP पास चालू हो जाएगा!",
+            parse_mode="Markdown",
+        )
+        return
+
+    if data.startswith("vip_approve_"):
+        if not is_admin(user_id):
+            return
+        target_uid = int(data.replace("vip_approve_", ""))
+        target_name = USER_CACHE.get(target_uid, {}).get("name", f"User_{target_uid}")
+        expiry = await sync_add_vip_to_sheet(target_uid, target_name, days=VIP_DAYS, notes="UPI Screenshot Approved")
+
+        try:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    "🎉 *बधाई हो! आपका VIP Pass एक्टिवेट हो गया है!*\n\n"
+                    f"• 💰 प्लान: *₹{VIP_PRICE} ({VIP_DAYS} दिन)*\n"
+                    f"• ⏳ वैधता (Valid Till): *{expiry}*\n"
+                    "• ✅ अब आप बिना किसी लिमिट के अनलिमिटेड MCQs और Mock Tests हल कर सकते हैं।\n\n"
+                    "🔥 अपनी तैयारी पूरे जोश से जारी रखें!"
+                ),
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+
+        try:
+            await query.message.edit_caption(
+                caption=(
+                    f"✅ *VIP APPROVED & SYNCED TO GOOGLE SHEET*\n"
+                    f"👤 {target_name} (`{target_uid}`)\n"
+                    f"⏳ Valid Till: *{expiry}*"
+                ),
+                parse_mode="Markdown",
+            )
+        except Exception:
+            await query.message.reply_text(f"✅ VIP Approved for `{target_uid}` till `{expiry}`.", parse_mode="Markdown")
+        return
+
+    if data.startswith("vip_reject_"):
+        if not is_admin(user_id):
+            return
+        target_uid = int(data.replace("vip_reject_", ""))
+        try:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    "⚠️ *आपका पेमेंट वेरिफाई नहीं हो सका।*\n\n"
+                    f"कृपया सही पेमेंट स्क्रीनशॉट व UTR नंबर के साथ {SUPPORT_USERNAME} से संपर्क करें।"
+                ),
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+
+        try:
+            await query.message.edit_caption(
+                caption=f"❌ *PAYMENT REJECTED* — User ID: `{target_uid}`",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            await query.message.reply_text(f"❌ Payment rejected for `{target_uid}`.", parse_mode="Markdown")
+        return
+
+    # ---- Language Switch ----
     if data.startswith("lang_"):
         chosen = data.replace("lang_", "")
         if chosen in LANG_LABELS:
@@ -666,6 +1163,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.message.reply_text(f"✅ भाषा सेट की गई: *{LANG_LABELS[chosen]}*", parse_mode="Markdown")
         return
 
+    # ---- Stream / Subject Selection ----
     if data.startswith("cat_"):
         cat = data.replace("cat_", "")
         subjects = get_subjects_by_category(cat)
@@ -687,6 +1185,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data.startswith("sub_"):
+        # Daily free quota check (only in DM; admins & VIPs get unlimited)
+        allowed, _ = check_free_quota(user_id)
+        if not allowed:
+            await query.message.reply_text(
+                _vip_offer_text(limit_reached=True),
+                reply_markup=_vip_offer_markup(),
+                parse_mode="Markdown",
+            )
+            return
+
         payload = data.replace("sub_", "")
         cat, subject = payload.split("|", 1)
 
@@ -723,6 +1231,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         q = random.choice(unseen_pool)
         seen_set.add(_q_sig(q))
+        if VIP_ENABLED and not is_vip_user(user_id):
+            increment_daily_usage(user_id, amount=1)
 
         lang = get_user_lang(user_id)
         q_text, opts, exp = format_poll_content(q, lang=lang, prefix=f"[{subject}] ")
@@ -935,11 +1445,15 @@ async def calculate_upsssc_rank(update: Update, raw_text: str):
     await update.message.reply_text(reply, reply_markup=btn, parse_mode="Markdown")
 
 
-# -------------------- SCHEDULED DAILY LIVE TEST (9:00 PM IST) --------------------
+# -------------------- SCHEDULED DAILY LIVE TEST & VIP SYNC --------------------
 async def scheduled_daily_test(context: ContextTypes.DEFAULT_TYPE):
     for gid in list(ACTIVE_GROUPS):
         if not LIVE_TESTS.get(gid, {}).get("active"):
             asyncio.create_task(run_live_test(gid, context, num_q=15, lang="bi"))
+
+
+async def periodic_vip_sync(context: ContextTypes.DEFAULT_TYPE):
+    await sync_load_vips()
 
 
 # -------------------- RENDER FREE HEALTH SERVER --------------------
@@ -949,17 +1463,25 @@ async def health_check(request):
 
 async def main():
     await sync_load_leaderboard()
+    await sync_load_vips()
 
     app = ApplicationBuilder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("vip", vip_info_command))
     app.add_handler(CommandHandler("stats", admin_stats))
     app.add_handler(CommandHandler("sync", admin_sync_bank))
+    app.add_handler(CommandHandler("addvip", admin_add_vip))
+    app.add_handler(CommandHandler("removevip", admin_remove_vip))
+    app.add_handler(CommandHandler("viplist", admin_vip_list))
+    app.add_handler(CommandHandler("syncvip", admin_sync_vip))
+    app.add_handler(CommandHandler("vipmode", admin_vip_mode))
     app.add_handler(CommandHandler("addgroup", admin_add_group))
     app.add_handler(CommandHandler("removegroup", admin_remove_group))
     app.add_handler(CommandHandler("groups", admin_list_groups))
     app.add_handler(CommandHandler("livetest", admin_livetest))
     app.add_handler(CommandHandler("broadcast", admin_broadcast))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_payment_screenshot))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_admin_pdf))
     app.add_handler(CallbackQueryHandler(callback_router))
     app.add_handler(PollAnswerHandler(handle_poll_answer))
@@ -970,6 +1492,8 @@ async def main():
             scheduled_daily_test,
             time=datetime.time(hour=21, minute=0, tzinfo=IST),
         )
+        # हर 30 मिनट में Google Sheet के VIP_Users से ऑटो-सिंक (यदि आपने शीट में मैन्युअल बदलाव किया हो)
+        app.job_queue.run_repeating(periodic_vip_sync, interval=1800, first=1800)
 
     web_app = web.Application()
     web_app.router.add_get("/", health_check)
@@ -982,10 +1506,11 @@ async def main():
     await app.start()
     await app.updater.start_polling()
 
-    # स्टार्ट होते ही बैकग्राउंड में सभी विषयों के सवाल पहले से लोड करें
     asyncio.create_task(background_preloader())
 
-    logger.info(f"Bot & Health Server live on port {PORT} | Active Groups: {sorted(ACTIVE_GROUPS)}")
+    logger.info(
+        f"Bot & Health Server live on port {PORT} | Active Groups: {sorted(ACTIVE_GROUPS)} | VIP Lock: {VIP_ENABLED}"
+    )
     await asyncio.Event().wait()
 
 
