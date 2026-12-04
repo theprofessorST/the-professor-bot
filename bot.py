@@ -30,6 +30,7 @@ from question_engine import (
     DEFAULT_BATCH_SIZE,
     fetch_verified_subject_batch,
     fetch_verified_pdf_batch,
+    format_poll_content,
     save_bank,
 )
 
@@ -50,6 +51,11 @@ IST = pytz.timezone("Asia/Kolkata")
 QUESTIONS_FILE = "questions.json"
 GROUPS_FILE = "active_groups.json"
 TMP_PDF_DIR = "/tmp/professor_docs"
+
+# Background Pre-Loader settings (prevents 10-second wait on first click)
+PRELOAD_MIN_PER_SUBJECT = int(os.getenv("PRELOAD_MIN_PER_SUBJECT", "4"))
+PRELOAD_BATCH_SIZE = int(os.getenv("PRELOAD_BATCH_SIZE", "6"))
+PRELOAD_SLEEP_SEC = float(os.getenv("PRELOAD_SLEEP_SEC", "6.0"))
 # ================================================================================
 
 os.makedirs(TMP_PDF_DIR, exist_ok=True)
@@ -121,9 +127,16 @@ QUESTIONS = load_questions_bank()
 
 USER_CACHE = {}        # {user_id: {"name": str, "correct": int, "total": int}}
 USER_SEEN = {}         # {user_id: set(question_signatures)}
+USER_LANG = {}         # {user_id: "bi" | "hi" | "en"}  (default "bi" = Bilingual)
 ACTIVE_POLLS = {}      # {poll_id: {"correct_id": int, "chat_id": int, "is_live": bool}}
 LIVE_TESTS = {}        # {chat_id: {"scores": {user_id: {"name": str, "score": float}}, "active": bool}}
 REFILL_LOCKS = {}      # {(cat, subject): asyncio.Lock()}
+
+LANG_LABELS = {
+    "bi": "🌐 Bilingual (Eng + हिंदी)",
+    "hi": "🇮🇳 केवल हिंदी",
+    "en": "🇬🇧 Only English",
+}
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -133,6 +146,14 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+
+
+def get_user_lang(user_id: int) -> str:
+    return USER_LANG.get(user_id, "bi")
+
+
+def _q_sig(q: dict) -> str:
+    return str(q.get("question_en") or q.get("question", "")).strip().lower()[:140]
 
 
 # -------------------- GOOGLE SHEET SYNC HELPERS --------------------
@@ -176,11 +197,19 @@ async def sync_update_user(user_id: int, name: str, add_correct: int, add_total:
 
 
 def get_subjects_by_category(cat: str):
-    existing_subs = set(
-        q["subject"] for q in QUESTIONS if q.get("category", "Civil") == cat and q.get("subject")
+    ordered = list(SUBJECTS_BY_CATEGORY.get(cat, []))
+    existing_extra = sorted(
+        list(
+            set(
+                q["subject"]
+                for q in QUESTIONS
+                if q.get("category", "Civil") == cat
+                and q.get("subject")
+                and q["subject"] not in ordered
+            )
+        )
     )
-    default_subs = set(SUBJECTS_BY_CATEGORY.get(cat, []))
-    return sorted(list(existing_subs | default_subs))
+    return ordered + existing_extra
 
 
 async def _silent_refill_subject(cat: str, subject: str, count: int = DEFAULT_BATCH_SIZE):
@@ -199,6 +228,34 @@ async def _silent_refill_subject(cat: str, subject: str, count: int = DEFAULT_BA
         if new_items:
             save_bank(new_items, QUESTIONS_FILE, overwrite=False)
             QUESTIONS = load_questions_bank(QUESTIONS_FILE)
+            logger.info(f"Bank refilled: +{len(new_items)} items for [{cat} | {subject}] (Total: {len(QUESTIONS)})")
+
+
+async def background_preloader():
+    """
+    Runs silently after startup so every Civil & Non-Tech subject already has
+    ready-to-serve verified bilingual questions before students click.
+    """
+    await asyncio.sleep(3)
+    logger.info("Background preloader started...")
+    all_pairs = []
+    for cat in ("Civil", "Non-Tech"):
+        for sub in SUBJECTS_BY_CATEGORY.get(cat, []):
+            all_pairs.append((cat, sub))
+
+    for cat, sub in all_pairs:
+        try:
+            current_cnt = sum(
+                1 for q in QUESTIONS if q.get("category", "Civil") == cat and q.get("subject") == sub
+            )
+            if current_cnt < PRELOAD_MIN_PER_SUBJECT:
+                await _silent_refill_subject(cat, sub, count=PRELOAD_BATCH_SIZE)
+                await asyncio.sleep(PRELOAD_SLEEP_SEC)
+        except Exception as e:
+            logger.warning(f"Preloader skipped [{cat} | {sub}]: {e}")
+            await asyncio.sleep(PRELOAD_SLEEP_SEC)
+
+    logger.info(f"Background preloader completed. Active bank size: {len(QUESTIONS)}")
 
 
 def _cleanup_file(path: Optional[str]):
@@ -216,21 +273,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         asyncio.create_task(sync_update_user(user.id, user.first_name, 0, 0))
 
     if update.effective_chat.type != "private":
-        # केवल एक्टिव ग्रुप में ही रिप्लाई करें; बंद ग्रुप में बॉट शांत रहेगा
         if update.effective_chat.id not in ACTIVE_GROUPS:
             return
         await update.message.reply_text(
             "👋 *The Professor Bot* सक्रिय है!\n"
             "• ग्रुप में रोज़ रात *9:00 PM* पर Auto Live Test होगा।\n"
-            "• Subject-wise MCQ और Rank Predictor के लिए मुझे प्राइवेट मैसेज (DM) करें।",
+            "• Subject-wise MCQ (Bilingual) और Rank Predictor के लिए मुझे प्राइवेट मैसेज (DM) करें।",
             parse_mode="Markdown",
         )
         return
 
+    cur_lang = LANG_LABELS[get_user_lang(user.id)]
     text = (
         f"🙏 नमस्ते *{user.first_name}*!\n\n"
         "*The Professor — UPSSSC JE Civil Preparation Bot* में आपका स्वागत है।\n"
-        "📚 नया व वेरिफाइड *UPSSSC JE* प्रश्न बैंक सक्रिय है।\n\n"
+        "📚 नया व वेरिफाइड *UPSSSC JE* प्रश्न बैंक (Civil + Computer + UP GS) सक्रिय है।\n"
+        f"🌐 वर्तमान भाषा मोड: *{cur_lang}*\n\n"
         "👇 नीचे दिए गए विकल्प चुनकर अपनी तैयारी शुरू करें:"
     )
     await update.message.reply_text(text, reply_markup=MAIN_KEYBOARD, parse_mode="Markdown")
@@ -241,10 +299,13 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     civil_cnt = sum(1 for q in QUESTIONS if q.get("category", "Civil") == "Civil")
     nontech_cnt = len(QUESTIONS) - civil_cnt
+    loaded_subs = len(set(q.get("subject", "") for q in QUESTIONS if q.get("subject")))
+    total_subs = sum(len(v) for v in SUBJECTS_BY_CATEGORY.values())
     await update.message.reply_text(
         f"📊 *Admin Dashboard*\n\n"
         f"👥 कुल रजिस्टर्ड छात्र: *{len(USER_CACHE)}*\n"
         f"📢 सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
+        f"📚 प्री-लोडेड विषय: *{loaded_subs}/{total_subs}*\n"
         f"🏗️ Civil प्रश्न (स्टॉक): *{civil_cnt:,}*\n"
         f"💻 Non-Tech प्रश्न (स्टॉक): *{nontech_cnt:,}*",
         parse_mode="Markdown",
@@ -252,7 +313,7 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Hidden admin-only command (/sync) to clear old questions cleanly."""
+    """Hidden admin-only command (/sync) to clear old questions and restart background preload."""
     global QUESTIONS
     if not is_admin(update.effective_user.id):
         return
@@ -260,15 +321,12 @@ async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_bank([], QUESTIONS_FILE, overwrite=True)
     QUESTIONS = []
     USER_SEEN.clear()
-    await update.message.reply_text("✅ पुराना स्टॉक साफ़ हो गया। अब सभी विषयों में नए वेरिफाइड प्रश्न अपने-आप लोड होंगे।")
+    asyncio.create_task(background_preloader())
+    await update.message.reply_text("✅ पुराना स्टॉक साफ़ हो गया। बैकग्राउंड में सभी विषयों के नए बाइलिंगुअल प्रश्न लोड शुरू हो गए हैं।")
 
 
 # -------------------- MULTI-GROUP ADMIN CONTROLS --------------------
 async def admin_add_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Admin-only: किसी भी ग्रुप को तुरंत चालू करें।
-    उपयोग: ग्रुप के अंदर `/addgroup` लिखें, या DM में `/addgroup -1001234567890` भेजें।
-    """
     if not is_admin(update.effective_user.id):
         return
 
@@ -301,10 +359,6 @@ async def admin_add_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_remove_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Admin-only: किसी भी ग्रुप को तुरंत बंद करें।
-    उपयोग: ग्रुप के अंदर `/removegroup` लिखें, या DM में `/removegroup -1001234567890` भेजें।
-    """
     if not is_admin(update.effective_user.id):
         return
 
@@ -337,7 +391,6 @@ async def admin_remove_group(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def admin_list_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin-only: सभी सक्रिय ग्रुप IDs देखें।"""
     if not is_admin(update.effective_user.id):
         return
 
@@ -366,7 +419,6 @@ async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔ यह कमांड केवल Admin के लिए है।")
         return
 
-    # केस 1: कमांड के साथ किसी खास ग्रुप की ID दी गई हो (/livetest -100123456)
     if context.args:
         try:
             target_id = int(context.args[0].strip())
@@ -379,7 +431,6 @@ async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             pass
 
-    # केस 2: अगर किसी ग्रुप के अंदर /livetest लिखा गया हो
     if update.effective_chat.type != "private":
         cid = update.effective_chat.id
         if cid not in ACTIVE_GROUPS:
@@ -391,7 +442,6 @@ async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
         asyncio.create_task(run_live_test(cid, context, num_q=15))
         return
 
-    # केस 3: अगर DM से बिना ID के /livetest भेजा गया हो -> सभी सक्रिय ग्रुप में एक साथ शुरू करें
     if not ACTIVE_GROUPS:
         cid = update.effective_chat.id
         if LIVE_TESTS.get(cid, {}).get("active"):
@@ -444,7 +494,7 @@ async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     cap = (update.message.caption or "").strip()
     count = 15
-    subject_hint = "Civil Engineering"
+    subject_hint = "Building Materials"
     if cap:
         parts = cap.split()
         try:
@@ -453,6 +503,13 @@ async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 subject_hint = " ".join(parts[1:]).strip()
         except ValueError:
             subject_hint = cap
+
+    low_hint = subject_hint.lower()
+    category = (
+        "Non-Tech"
+        if any(k in low_hint for k in ("computer", "up gk", "up general", "general studies", "current", "gs", "non-tech"))
+        else "Civil"
+    )
 
     status = await update.message.reply_text("⏳ फ़ाइल प्रोसेस हो रही है...")
     local_path = os.path.join(TMP_PDF_DIR, f"{int(datetime.datetime.now().timestamp())}.pdf")
@@ -463,13 +520,16 @@ async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pdf_path=local_path,
             count=count,
             subject_hint=subject_hint,
-            category="Civil",
+            category=category,
             existing_questions=QUESTIONS,
         )
         added = save_bank(items, QUESTIONS_FILE, overwrite=False)
         if added > 0:
             QUESTIONS = load_questions_bank(QUESTIONS_FILE)
-        await status.edit_text(f"✅ बैंक अपडेट: *{added}* नए प्रश्न जोड़े गए ({subject_hint})। नोट: {msg}", parse_mode="Markdown")
+        await status.edit_text(
+            f"✅ बैंक अपडेट: *{added}* नए बाइलिंगुअल प्रश्न जोड़े गए ({category} • {subject_hint})। नोट: {msg}",
+            parse_mode="Markdown",
+        )
     except Exception as e:
         await status.edit_text(f"❌ त्रुटि: `{e}`", parse_mode="Markdown")
     finally:
@@ -477,6 +537,29 @@ async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # -------------------- MENU HANDLERS --------------------
+def _build_stream_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    cur = get_user_lang(user_id)
+    buttons = [
+        [InlineKeyboardButton("🏗️ Civil Engineering (17 Subjects)", callback_data="cat_Civil")],
+        [InlineKeyboardButton("💻 Computer & UP GS (Non-Tech)", callback_data="cat_Non-Tech")],
+        [
+            InlineKeyboardButton(
+                f"{'✅ ' if cur == 'bi' else ''}🌐 Bilingual",
+                callback_data="lang_bi",
+            ),
+            InlineKeyboardButton(
+                f"{'✅ ' if cur == 'hi' else ''}🇮🇳 हिंदी",
+                callback_data="lang_hi",
+            ),
+            InlineKeyboardButton(
+                f"{'✅ ' if cur == 'en' else ''}🇬🇧 English",
+                callback_data="lang_en",
+            ),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
 async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
         return
@@ -493,13 +576,9 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "📚 Subject Wise MCQ":
-        buttons = [
-            [InlineKeyboardButton("🏗️ Civil Engineering (Technical)", callback_data="cat_Civil")],
-            [InlineKeyboardButton("💻 Computer & UP GS (Non-Tech)", callback_data="cat_Non-Tech")],
-        ]
         await update.message.reply_text(
-            "📂 *पहले अपनी स्ट्रीम / सेक्शन चुनें:*",
-            reply_markup=InlineKeyboardMarkup(buttons),
+            f"📂 *पहले अपनी स्ट्रीम / सेक्शन चुनें:*\n_(भाषा मोड: {LANG_LABELS[get_user_lang(user.id)]})_",
+            reply_markup=_build_stream_keyboard(user.id),
             parse_mode="Markdown",
         )
 
@@ -507,7 +586,7 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if LIVE_TESTS.get(chat_id, {}).get("active"):
             await update.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है!")
             return
-        asyncio.create_task(run_live_test(chat_id, context, num_q=10))
+        asyncio.create_task(run_live_test(chat_id, context, num_q=10, lang=get_user_lang(user.id)))
 
     elif text == "🏆 Leaderboard":
         if not USER_CACHE:
@@ -557,7 +636,7 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "ℹ️ *The Professor — UPSSSC JE Civil Bot*\n\n"
             "🎯 *मिशन:* आगामी UPSSSC JE Civil भर्ती के लिए स्तरीय और नियमित अभ्यास।\n"
             "📚 *फीचर्स:*\n"
-            "• Subject-wise Verified Exam Quiz Polls\n"
+            "• संपूर्ण UPSSSC JE Civil + Computer + UP GS (Bilingual) Quiz Polls\n"
             "• Auto-Timer Live Test (+1 / -0.25 Marking)\n"
             "• UPSSSC JE 4612 Rank & Department Predictor\n\n"
             "👨‍💻 *Powered by JE LOBBY*"
@@ -565,13 +644,27 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
 
 
-# -------------------- CALLBACKS (CATEGORY & SUBJECT QUIZ) --------------------
+# -------------------- CALLBACKS (CATEGORY, LANGUAGE & SUBJECT QUIZ) --------------------
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global QUESTIONS
     query = update.callback_query
     await query.answer()
     data = query.data
     user_id = query.from_user.id
+
+    if data.startswith("lang_"):
+        chosen = data.replace("lang_", "")
+        if chosen in LANG_LABELS:
+            USER_LANG[user_id] = chosen
+            try:
+                await query.message.edit_text(
+                    f"📂 *पहले अपनी स्ट्रीम / सेक्शन चुनें:*\n_(भाषा मोड: {LANG_LABELS[chosen]})_",
+                    reply_markup=_build_stream_keyboard(user_id),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                await query.message.reply_text(f"✅ भाषा सेट की गई: *{LANG_LABELS[chosen]}*", parse_mode="Markdown")
+        return
 
     if data.startswith("cat_"):
         cat = data.replace("cat_", "")
@@ -588,7 +681,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             buttons.append(row)
 
         await query.message.reply_text(
-            f"📚 *{cat} — विषय चुनें (मिक्स सवाल आएंगे):*",
+            f"📚 *{cat} — विषय चुनें ({LANG_LABELS[get_user_lang(user_id)]}):*",
             reply_markup=InlineKeyboardMarkup(buttons),
             parse_mode="Markdown",
         )
@@ -602,10 +695,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             q for q in QUESTIONS
             if q.get("category", "Civil") == cat and q.get("subject") == subject
         ]
-        unseen_pool = [
-            q for q in pool
-            if str(q.get("question", "")).strip().lower()[:140] not in seen_set
-        ]
+        unseen_pool = [q for q in pool if _q_sig(q) not in seen_set]
 
         if not unseen_pool:
             wait_msg = await query.message.reply_text("⏳ प्रश्न लोड हो रहा है...")
@@ -618,10 +708,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 q for q in QUESTIONS
                 if q.get("category", "Civil") == cat and q.get("subject") == subject
             ]
-            unseen_pool = [
-                q for q in pool
-                if str(q.get("question", "")).strip().lower()[:140] not in seen_set
-            ]
+            unseen_pool = [q for q in pool if _q_sig(q) not in seen_set]
 
         if not unseen_pool and pool:
             unseen_pool = pool
@@ -635,17 +722,20 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             asyncio.create_task(_silent_refill_subject(cat, subject, count=DEFAULT_BATCH_SIZE))
 
         q = random.choice(unseen_pool)
-        seen_set.add(str(q.get("question", "")).strip().lower()[:140])
+        seen_set.add(_q_sig(q))
+
+        lang = get_user_lang(user_id)
+        q_text, opts, exp = format_poll_content(q, lang=lang, prefix=f"[{subject}] ")
 
         next_btn = InlineKeyboardMarkup(
             [[InlineKeyboardButton("➡️ अगला सवाल (Next MCQ)", callback_data=f"sub_{cat}|{subject}")]]
         )
         sent_poll = await query.message.reply_poll(
-            question=f"[{subject}] {q['question']}"[:295],
-            options=[str(o)[:95] for o in q["options"][:4]],
+            question=q_text,
+            options=opts,
             type=Poll.QUIZ,
             correct_option_id=int(q["correct_id"]),
-            explanation=str(q.get("explanation", ""))[:195],
+            explanation=exp,
             is_anonymous=False,
             reply_markup=next_btn,
         )
@@ -657,16 +747,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # -------------------- LIVE TEST ENGINE --------------------
-async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, num_q: int = 15):
+async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, num_q: int = 15, lang: str = "bi"):
     global QUESTIONS
     LIVE_TESTS[chat_id] = {"scores": {}, "active": True}
 
     try:
         if len(QUESTIONS) < num_q:
             wait_msg = await context.bot.send_message(chat_id=chat_id, text="⏳ टेस्ट पेपर तैयार हो रहा है...")
-            picks = random.sample(SUBJECTS_BY_CATEGORY["Civil"], k=min(2, len(SUBJECTS_BY_CATEGORY["Civil"])))
+            picks = random.sample(SUBJECTS_BY_CATEGORY["Civil"], k=min(3, len(SUBJECTS_BY_CATEGORY["Civil"])))
             for sub in picks:
-                await _silent_refill_subject("Civil", sub, count=max(6, num_q // 2 + 2))
+                await _silent_refill_subject("Civil", sub, count=max(6, num_q // 2))
             try:
                 await wait_msg.delete()
             except Exception:
@@ -682,7 +772,7 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, num_q:
             chat_id=chat_id,
             text=(
                 "🚨 *UPSSSC JE LIVE TEST शुरू हो रहा है!*\n\n"
-                f"📌 कुल प्रश्न: *{len(test_qs)}* (सभी विषयों से मिक्स)\n"
+                f"📌 कुल प्रश्न: *{len(test_qs)}* (सभी विषयों से मिक्स • Bilingual)\n"
                 "⏱️ समय प्रति प्रश्न: *25 सेकंड*\n"
                 "📊 मार्किंग: *+1 सही | -0.25 गलत*\n\n"
                 "तैयार हो जाइए... पहला प्रश्न 5 सेकंड में!"
@@ -692,13 +782,18 @@ async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, num_q:
         await asyncio.sleep(5)
 
         for idx, q in enumerate(test_qs, 1):
+            q_text, opts, exp = format_poll_content(
+                q,
+                lang=lang,
+                prefix=f"Q{idx}/{len(test_qs)} [{q['subject']}]: ",
+            )
             sent_poll = await context.bot.send_poll(
                 chat_id=chat_id,
-                question=f"Q{idx}/{len(test_qs)} [{q['subject']}]: {q['question']}"[:295],
-                options=[str(o)[:95] for o in q["options"][:4]],
+                question=q_text,
+                options=opts,
                 type=Poll.QUIZ,
                 correct_option_id=int(q["correct_id"]),
-                explanation=str(q.get("explanation", ""))[:195],
+                explanation=exp,
                 open_period=25,
                 is_anonymous=False,
             )
@@ -844,7 +939,7 @@ async def calculate_upsssc_rank(update: Update, raw_text: str):
 async def scheduled_daily_test(context: ContextTypes.DEFAULT_TYPE):
     for gid in list(ACTIVE_GROUPS):
         if not LIVE_TESTS.get(gid, {}).get("active"):
-            asyncio.create_task(run_live_test(gid, context, num_q=15))
+            asyncio.create_task(run_live_test(gid, context, num_q=15, lang="bi"))
 
 
 # -------------------- RENDER FREE HEALTH SERVER --------------------
@@ -886,6 +981,10 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
+
+    # स्टार्ट होते ही बैकग्राउंड में सभी विषयों के सवाल पहले से लोड करें
+    asyncio.create_task(background_preloader())
+
     logger.info(f"Bot & Health Server live on port {PORT} | Active Groups: {sorted(ACTIVE_GROUPS)}")
     await asyncio.Event().wait()
 

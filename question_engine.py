@@ -12,27 +12,35 @@ logger = logging.getLogger("professor_q_engine")
 GENERATOR_MODEL = os.getenv("GEMINI_GENERATOR_MODEL", "gemini-3.5-flash-lite")
 REVIEWER_MODEL = os.getenv("GEMINI_REVIEWER_MODEL", "gemini-3.5-flash-lite")
 MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(25 * 1024 * 1024)))
-DEFAULT_BATCH_SIZE = int(os.getenv("BATCH_SIZE", "8"))
+DEFAULT_BATCH_SIZE = int(os.getenv("BATCH_SIZE", "6"))
 MAX_BATCH_SIZE = int(os.getenv("MAX_BATCH_SIZE", "20"))
-RATE_LIMIT_DELAY_SEC = float(os.getenv("ENGINE_DELAY", "1.2"))
+RATE_LIMIT_DELAY_SEC = float(os.getenv("ENGINE_DELAY", "1.5"))
 
 SUBJECTS_BY_CATEGORY = {
     "Civil": [
-        "Soil Mechanics",
-        "Strength of Materials",
         "Building Materials",
+        "Concrete Technology",
+        "Strength of Materials",
+        "Structural Analysis",
+        "RCC Structures",
+        "Steel Structures",
+        "Soil Mechanics",
         "Fluid Mechanics",
+        "Hydrology",
         "Irrigation Engineering",
-        "Estimating & Costing",
         "Surveying",
-        "RCC & Steel Structures",
-        "Environmental Engineering",
         "Transportation Engineering",
+        "Environmental Engineering",
+        "Estimating & Costing",
+        "Construction Management",
+        "Engineering Mechanics",
+        "AutoCAD & Drawing",
     ],
     "Non-Tech": [
         "Computer Knowledge",
         "UP General Knowledge",
         "General Studies",
+        "Current Affairs",
     ],
 }
 
@@ -57,10 +65,13 @@ class MCQOptions(BaseModel):
 
 
 class GeneratedMCQ(BaseModel):
-    question: str
-    options: MCQOptions
+    question_en: str
+    question_hi: str
+    options_en: MCQOptions
+    options_hi: MCQOptions
     correct_answer: str
-    explanation: str
+    explanation_en: str
+    explanation_hi: str
     difficulty: str = "Moderate"
     topic: str = ""
     source_page: Optional[int] = None
@@ -135,38 +146,61 @@ def _sanitize_raw_items(items: List[GeneratedMCQ], existing_sigs: set) -> List[G
     batch_sigs = set()
 
     for q in items:
-        q_text = _clean_text(q.question)
-        exp_text = _clean_text(q.explanation)
+        q_en = _clean_text(q.question_en)
+        q_hi = _clean_text(q.question_hi)
+        exp_en = _clean_text(q.explanation_en)
+        exp_hi = _clean_text(q.explanation_hi)
         ans = _clean_text(q.correct_answer).upper()[:1]
-        opts = [
-            _clean_option(q.options.A),
-            _clean_option(q.options.B),
-            _clean_option(q.options.C),
-            _clean_option(q.options.D),
+
+        opts_en = [
+            _clean_option(q.options_en.A),
+            _clean_option(q.options_en.B),
+            _clean_option(q.options_en.C),
+            _clean_option(q.options_en.D),
+        ]
+        opts_hi = [
+            _clean_option(q.options_hi.A),
+            _clean_option(q.options_hi.B),
+            _clean_option(q.options_hi.C),
+            _clean_option(q.options_hi.D),
         ]
 
-        if len(q_text) < 10 or q_text.lower() in BAD_PLACEHOLDERS:
+        if len(q_en) < 8 or q_en.lower() in BAD_PLACEHOLDERS:
             continue
-        if len(exp_text) < 5 or exp_text.lower() in BAD_PLACEHOLDERS:
-            continue
+        if len(q_hi) < 6 or q_hi.lower() in BAD_PLACEHOLDERS:
+            q_hi = q_en
         if ans not in {"A", "B", "C", "D"}:
             continue
-        if any(not o or o.lower() in BAD_PLACEHOLDERS for o in opts):
+        if any(not o or o.lower() in BAD_PLACEHOLDERS for o in opts_en):
             continue
-        if len(set(o.lower() for o in opts)) < 4:
+        if len(set(o.lower() for o in opts_en)) < 4:
             continue
 
-        sig = q_text.lower()[:140]
+        # Fallback per option if Hindi option is blank/placeholder
+        opts_hi = [
+            oh if (oh and oh.lower() not in BAD_PLACEHOLDERS) else oe
+            for oe, oh in zip(opts_en, opts_hi)
+        ]
+
+        if len(exp_en) < 4 or exp_en.lower() in BAD_PLACEHOLDERS:
+            exp_en = exp_hi if len(exp_hi) >= 4 else "Verified exam standard concept."
+        if len(exp_hi) < 4 or exp_hi.lower() in BAD_PLACEHOLDERS:
+            exp_hi = exp_en
+
+        sig = q_en.lower()[:140]
         if sig in existing_sigs or sig in batch_sigs:
             continue
         batch_sigs.add(sig)
 
         valid_items.append(
             GeneratedMCQ(
-                question=q_text[:260],
-                options=MCQOptions(A=opts[0], B=opts[1], C=opts[2], D=opts[3]),
+                question_en=q_en[:240],
+                question_hi=q_hi[:240],
+                options_en=MCQOptions(A=opts_en[0], B=opts_en[1], C=opts_en[2], D=opts_en[3]),
+                options_hi=MCQOptions(A=opts_hi[0], B=opts_hi[1], C=opts_hi[2], D=opts_hi[3]),
                 correct_answer=ans,
-                explanation=exp_text[:190],
+                explanation_en=exp_en[:185],
+                explanation_hi=exp_hi[:185],
                 difficulty=_clean_text(q.difficulty) or "Moderate",
                 topic=_clean_text(q.topic)[:80],
                 source_page=q.source_page if (q.source_page and q.source_page > 0) else None,
@@ -197,18 +231,27 @@ def _finalize_reviewed(
         if ans_letter not in letter_to_idx:
             continue
 
-        sig = q.question.strip().lower()[:140]
+        sig = q.question_en.strip().lower()[:140]
         if sig in existing_sigs:
             continue
+
+        opts_en = [q.options_en.A, q.options_en.B, q.options_en.C, q.options_en.D]
+        opts_hi = [q.options_hi.A, q.options_hi.B, q.options_hi.C, q.options_hi.D]
 
         accepted.append(
             {
                 "category": category,
                 "subject": subject,
-                "question": q.question,
-                "options": [q.options.A, q.options.B, q.options.C, q.options.D],
+                "question": q.question_en,
+                "question_en": q.question_en,
+                "question_hi": q.question_hi,
+                "options": opts_en,
+                "options_en": opts_en,
+                "options_hi": opts_hi,
                 "correct_id": letter_to_idx[ans_letter],
-                "explanation": q.explanation,
+                "explanation": q.explanation_hi or q.explanation_en,
+                "explanation_en": q.explanation_en,
+                "explanation_hi": q.explanation_hi,
                 "difficulty": q.difficulty,
                 "topic": q.topic or subject,
                 "question_type": q.question_type,
@@ -219,26 +262,83 @@ def _finalize_reviewed(
     return accepted
 
 
+def format_poll_content(q: Dict[str, Any], lang: str = "bi", prefix: str = "") -> Tuple[str, List[str], str]:
+    """
+    Formats a question record for Telegram Quiz Polls safely within strict Telegram limits:
+      - question <= 298 chars
+      - each option <= 98 chars
+      - explanation <= 198 chars
+    lang: 'bi' (English + Hindi), 'hi' (Hindi), 'en' (English)
+    """
+    q_en = _clean_text(q.get("question_en") or q.get("question", ""))
+    q_hi = _clean_text(q.get("question_hi") or q_en)
+    opts_en = [_clean_text(o) for o in (q.get("options_en") or q.get("options") or [])[:4]]
+    opts_hi = [_clean_text(o) for o in (q.get("options_hi") or opts_en)[:4]]
+    exp_en = _clean_text(q.get("explanation_en") or q.get("explanation", ""))
+    exp_hi = _clean_text(q.get("explanation_hi") or exp_en)
+
+    if lang == "hi":
+        q_text = f"{prefix}{q_hi}"[:298]
+        options = [o[:98] for o in opts_hi]
+        explanation = exp_hi[:198]
+    elif lang == "en":
+        q_text = f"{prefix}{q_en}"[:298]
+        options = [o[:98] for o in opts_en]
+        explanation = exp_en[:198]
+    else:
+        # Bilingual (English + Hindi)
+        if q_en.lower() == q_hi.lower():
+            q_text = f"{prefix}{q_en}"[:298]
+        else:
+            combined_q = f"{prefix}{q_en}\n{q_hi}"
+            if len(combined_q) <= 298:
+                q_text = combined_q
+            elif len(f"{q_en}\n{q_hi}") <= 298:
+                q_text = f"{q_en}\n{q_hi}"
+            else:
+                avail_each = max(80, (295 - len(prefix)) // 2)
+                q_text = f"{prefix}{q_en[:avail_each]}\n{q_hi[:avail_each]}"[:298]
+
+        options = []
+        for oe, oh in zip(opts_en, opts_hi):
+            if not oh or oe.lower() == oh.lower():
+                options.append(oe[:98])
+            else:
+                combo = f"{oe} / {oh}"
+                if len(combo) <= 98:
+                    options.append(combo)
+                else:
+                    options.append(f"{oe[:46]} / {oh[:46]}"[:98])
+
+        if exp_en.lower() == exp_hi.lower():
+            explanation = exp_hi[:198]
+        else:
+            combo_exp = f"{exp_hi} | {exp_en}"
+            explanation = combo_exp if len(combo_exp) <= 198 else exp_hi[:198]
+
+    return q_text, options, explanation
+
+
 async def fetch_verified_subject_batch(
     category: str,
     subject: str,
     count: int = DEFAULT_BATCH_SIZE,
     existing_questions: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Silently builds & audits a fresh batch of UPSSSC JE exam questions for a subject."""
+    """Silently builds & audits a fresh bilingual batch of UPSSSC JE exam questions."""
     client = _get_client()
     if client is None:
         return []
 
     n = max(1, min(int(count), MAX_BATCH_SIZE))
     existing_sigs = {
-        str(x.get("question", "")).strip().lower()[:140]
+        str(x.get("question_en") or x.get("question", "")).strip().lower()[:140]
         for x in (existing_questions or [])
-        if x.get("question")
+        if (x.get("question_en") or x.get("question"))
     }
 
     recent_samples = [
-        str(x.get("question", ""))[:90]
+        str(x.get("question_en") or x.get("question", ""))[:85]
         for x in (existing_questions or [])
         if x.get("subject") == subject
     ][-15:]
@@ -252,16 +352,17 @@ async def fetch_verified_subject_batch(
 You are a senior UPSSSC JE / SSC JE competitive examination paper setter ({category}).
 Subject: {subject}
 
-Create {n} completely original, high-standard, exam-oriented MCQs matching UPSSSC JE Civil / Non-Tech exam pattern.
+Create {n} completely original, high-standard, BILINGUAL (English + Hindi) exam-oriented MCQs matching the UPSSSC JE exam pattern.
 Include a healthy mix of Conceptual, Formula-based, Numerical, IS-Code / Standard Value, Statement-based, and Practical Application questions.
 
-STRICT RULES:
-1. Every question must be 100% self-contained, grammatically clean, and under 250 characters.
-2. Provide 4 concise, complete, distinct options (each under 90 characters). Do NOT include A)/B)/C)/D) prefixes or exam names/years inside options.
-3. `correct_answer` must be a single letter: "A", "B", "C", or "D".
-4. For numericals, keep calculations clean and verify units/formulas accurately.
-5. Keep `explanation` crisp, clear, and under 185 characters (natural exam-style explanation; never mention AI or models).
-6. Set `source_page` to null.
+STRICT BILINGUAL & LENGTH RULES (CRITICAL FOR TELEGRAM POLLS):
+1. Provide BOTH `question_en` (clear English, max 120 characters) AND `question_hi` (accurate natural Hindi technical translation, max 125 characters).
+2. Provide 4 distinct complete options in `options_en` (each max 42 characters) AND matching Hindi in `options_hi` (each max 44 characters). For purely numeric/unit/code values (like "13.33", "IS 456", "20 kN/m³"), keep the same value in both `options_en` and `options_hi`.
+3. Do NOT include A)/B)/C)/D) prefixes or exam names/years inside options.
+4. `correct_answer` must be a single letter: "A", "B", "C", or "D".
+5. Provide crisp `explanation_en` (max 90 chars) and `explanation_hi` (max 95 chars). Never mention AI or models.
+6. Verify all numerical calculations, formulas, and units accurately.
+7. Set `source_page` to null.
 {avoid_block}
 """
 
@@ -290,18 +391,23 @@ STRICT RULES:
         audit_payload = [
             {
                 "index": i,
-                "question": q.question,
-                "options": q.options.model_dump(),
+                "question_en": q.question_en,
+                "question_hi": q.question_hi,
+                "options_en": q.options_en.model_dump(),
+                "options_hi": q.options_hi.model_dump(),
                 "correct_answer": q.correct_answer,
-                "explanation": q.explanation,
+                "explanation_en": q.explanation_en,
             }
             for i, q in enumerate(raw_items)
         ]
 
         review_prompt = f"""
 You are a strict independent engineering exam auditor.
-Verify each MCQ below for technical accuracy, IS code / standard correctness, complete options, single correct key, and exact numerical math.
-Reject (`approved: false`) any ambiguous, incomplete, wrong, or flawed item.
+Verify each bilingual MCQ below for:
+1. Technical accuracy, IS-code / standard correctness, and exact numerical calculation.
+2. Accurate Hindi translation matching English meaning and option order (A, B, C, D).
+3. Complete, distinct options and single unambiguous correct answer.
+Reject (`approved: false`) any ambiguous, incomplete, mistranslated, or wrong item.
 If a numerical key is wrong but one option is exact, provide `recalculated_correct_answer` ("A", "B", "C", or "D").
 
 Items:
@@ -337,7 +443,7 @@ async def fetch_verified_pdf_batch(
     category: str = "Civil",
     existing_questions: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """Admin-only direct native PDF to verified MCQ pipeline."""
+    """Admin-only direct native PDF to verified bilingual MCQ pipeline."""
     if not os.path.exists(pdf_path) or os.path.getsize(pdf_path) == 0:
         return [], "PDF फ़ाइल खाली या अमान्य है।"
     if os.path.getsize(pdf_path) > MAX_PDF_BYTES:
@@ -352,9 +458,9 @@ async def fetch_verified_pdf_batch(
 
     n = max(1, min(int(count), MAX_BATCH_SIZE))
     existing_sigs = {
-        str(x.get("question", "")).strip().lower()[:140]
+        str(x.get("question_en") or x.get("question", "")).strip().lower()[:140]
         for x in (existing_questions or [])
-        if x.get("question")
+        if (x.get("question_en") or x.get("question"))
     }
 
     uploaded_file = None
@@ -372,12 +478,13 @@ async def fetch_verified_pdf_batch(
 
         gen_prompt = f"""
 Analyze the attached PDF carefully (concepts, formulas, tables, diagrams, numericals).
-Create {n} complete, exam-grade MCQs for UPSSSC JE ({subject_hint}).
+Create {n} complete, exam-grade BILINGUAL (English + Hindi) MCQs for UPSSSC JE ({subject_hint}).
 Rules:
-1. Self-contained questions under 250 chars; 4 complete distinct options under 90 chars each (no A)/B) prefixes or exam/year tags in options).
-2. `correct_answer` must be a single letter: "A", "B", "C", or "D".
-3. Crisp explanation under 185 chars. Verify all numerical calculations and units.
-4. Never invent facts not supported by the PDF.
+1. Provide BOTH `question_en` (max 120 chars) and `question_hi` (max 125 chars).
+2. Provide 4 complete distinct options in `options_en` (max 42 chars each) and matching `options_hi` (max 44 chars each), with no A)/B) prefixes or exam/year tags.
+3. `correct_answer` must be a single letter: "A", "B", "C", or "D".
+4. Provide crisp `explanation_en` (max 90 chars) and `explanation_hi` (max 95 chars). Verify all math and units.
+5. Never invent facts not supported by the PDF.
 """
         gen_resp = await _call_with_retry(
             client.models.generate_content,
@@ -403,16 +510,18 @@ Rules:
         audit_payload = [
             {
                 "index": i,
-                "question": q.question,
-                "options": q.options.model_dump(),
+                "question_en": q.question_en,
+                "question_hi": q.question_hi,
+                "options_en": q.options_en.model_dump(),
+                "options_hi": q.options_hi.model_dump(),
                 "correct_answer": q.correct_answer,
-                "explanation": q.explanation,
+                "explanation_en": q.explanation_en,
             }
             for i, q in enumerate(raw_items)
         ]
         review_prompt = f"""
-Audit every MCQ below strictly against the attached PDF.
-Check completeness, 4 distinct options, exact answer key, recalculated math/units, and source consistency.
+Audit every bilingual MCQ below strictly against the attached PDF.
+Check completeness, 4 distinct options, accurate Hindi translation, exact answer key, recalculated math/units, and source consistency.
 Reject any flawed or unsupported item.
 
 Items:
@@ -464,10 +573,13 @@ def save_bank(
         except Exception:
             existing = []
 
-    seen = {str(x.get("question", "")).strip().lower()[:140] for x in existing}
+    seen = {
+        str(x.get("question_en") or x.get("question", "")).strip().lower()[:140]
+        for x in existing
+    }
     added = 0
     for q in questions:
-        sig = str(q.get("question", "")).strip().lower()[:140]
+        sig = str(q.get("question_en") or q.get("question", "")).strip().lower()[:140]
         if sig and sig not in seen:
             existing.append(q)
             seen.add(sig)
