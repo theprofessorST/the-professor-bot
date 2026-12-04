@@ -4,6 +4,9 @@ import random
 import asyncio
 import datetime
 import logging
+import html
+import hashlib
+import urllib.parse
 from typing import Dict, List, Optional, Set, Tuple
 import pytz
 import aiohttp
@@ -66,6 +69,9 @@ VIP_PRICE = int(os.getenv("VIP_PRICE", "159"))
 VIP_DAYS = int(os.getenv("VIP_DAYS", "365"))
 UPI_ID = os.getenv("UPI_ID", "theprofessorst@ybl").strip()
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@theprofessorST").strip()
+UPI_NAME = os.getenv("UPI_NAME", "The Professor JE").strip()
+VIP_QR_URL = os.getenv("VIP_QR_URL", "").strip()
+PUBLIC_BASE_URL = (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 
 # Exam Schedule Distributions
 # Daily 9:00 PM MCQ: 25Q (12 Civil + 5 Computer + 8 UP GS & UP Current Affairs), +1 / 0
@@ -279,31 +285,166 @@ def check_free_quota(user_id: int) -> Tuple[bool, int]:
     return remaining > 0, remaining
 
 
-def _vip_offer_text(limit_reached: bool = False) -> str:
+def build_upi_query(user_id: Optional[int] = None) -> str:
+    note = f"The Professor VIP {VIP_DAYS}D" + (f" UID {user_id}" if user_id else "")
+    params = {
+        "pa": UPI_ID,
+        "pn": UPI_NAME,
+        "am": str(VIP_PRICE),
+        "cu": "INR",
+        "tn": note,
+    }
+    return urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+
+def build_upi_uri(user_id: Optional[int] = None) -> str:
+    return f"upi://pay?{build_upi_query(user_id)}"
+
+
+def build_pay_link(user_id: Optional[int] = None) -> str:
+    if not PUBLIC_BASE_URL.startswith("http"):
+        return ""
+    suffix = f"?uid={user_id}" if user_id else ""
+    return f"{PUBLIC_BASE_URL}/pay{suffix}"
+
+
+def _qr_image_url_for_upi() -> str:
+    if VIP_QR_URL.startswith("http"):
+        return VIP_QR_URL
+    encoded_upi = urllib.parse.quote(build_upi_uri(), safe="")
+    return f"https://quickchart.io/qr?size=520&margin=2&ecLevel=M&text={encoded_upi}"
+
+
+async def get_vip_qr_file_path() -> Optional[str]:
+    """
+    Returns local path to a crisp UPI QR PNG image.
+    Priority: 1) custom vip_qr.png in repo, 2) cached dynamic QR in /tmp, 3) fetched PNG via QuickChart/QRServer.
+    """
+    if os.path.exists("vip_qr.png") and os.path.getsize("vip_qr.png") > 100:
+        return "vip_qr.png"
+
+    sig_src = f"{VIP_QR_URL}|{UPI_ID}|{UPI_NAME}|{VIP_PRICE}|{VIP_DAYS}"
+    cache_key = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
+    cached_path = os.path.join(TMP_PDF_DIR, f"vip_qr_{cache_key}.png")
+    if os.path.exists(cached_path) and os.path.getsize(cached_path) > 200:
+        return cached_path
+
+    encoded_upi = urllib.parse.quote(build_upi_uri(), safe="")
+    candidates = []
+    if VIP_QR_URL.startswith("http"):
+        candidates.append(VIP_QR_URL)
+    candidates.extend(
+        [
+            f"https://quickchart.io/qr?size=520&margin=2&ecLevel=M&text={encoded_upi}",
+            f"https://api.qrserver.com/v1/create-qr-code/?size=520x520&margin=20&data={encoded_upi}",
+        ]
+    )
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            for url in candidates:
+                try:
+                    async with session.get(url, timeout=10) as resp:
+                        if resp.status == 200:
+                            content = await resp.read()
+                            if content and len(content) > 200:
+                                with open(cached_path, "wb") as f:
+                                    f.write(content)
+                                return cached_path
+                except Exception as inner_err:
+                    logger.warning(f"QR fetch failed from {url[:50]}: {inner_err}")
+    except Exception as e:
+        logger.warning(f"QR session error: {e}")
+
+    return None
+
+
+def _vip_offer_html(
+    user_id: Optional[int] = None,
+    limit_reached: bool = False,
+    extra_note: str = "",
+) -> str:
+    esc_upi = html.escape(UPI_ID)
+    esc_support = html.escape(SUPPORT_USERNAME)
+    dur_label = html.escape(_vip_duration_label(VIP_DAYS))
+    pay_link = build_pay_link(user_id)
+
+    prefix = f"{extra_note}\n\n" if extra_note else ""
     header = (
-        f"🔒 *आज की फ्री लिमिट ({FREE_DAILY_LIMIT}/{FREE_DAILY_LIMIT} प्रश्न) पूरी हो गई है!*\n\n"
+        f"🔒 <b>आज की फ्री लिमिट ({FREE_DAILY_LIMIT}/{FREE_DAILY_LIMIT} प्रश्न) पूरी हो गई है!</b>\n\n"
         if limit_reached
-        else "👑 *The Professor — UPSSSC JE VIP Pass*\n\n"
+        else "👑 <b>The Professor — UPSSSC JE VIP Pass</b>\n\n"
     )
+
+    if pay_link:
+        esc_link = html.escape(pay_link, quote=True)
+        upi_line = (
+            f"💳 <b>UPI Payment ID:</b> <a href=\"{esc_link}\">{esc_upi}</a> <i>(पेमेंट के लिए क्लिक करें)</i>\n"
+            f"📋 कॉपी करें: <code>{esc_upi}</code>\n"
+        )
+    else:
+        upi_line = f"💳 <b>UPI Payment ID:</b> <code>{esc_upi}</code>\n"
+
     return (
-        f"{header}"
-        f"अनलिमिटेड तैयारी के लिए *VIP Pass* एक्टिवेट करें:\n"
-        f"• 💰 शुल्क: *₹{VIP_PRICE} केवल*\n"
-        f"• ⏳ वैधता: *{_vip_duration_label(VIP_DAYS)}*\n"
+        f"{prefix}{header}"
+        f"अनलिमिटेड तैयारी के लिए <b>VIP Pass</b> एक्टिवेट करें:\n"
+        f"• 💰 शुल्क: <b>₹{VIP_PRICE} केवल</b> | ⏳ वैधता: <b>{dur_label}</b>\n"
         f"• ✅ सभी Civil + Computer + UP GS में Unlimited Bilingual MCQs\n"
-        f"• ✅ Unlimited Daily (25Q) & Full Grand Mock Tests (100Q)\n\n"
-        f"💳 *UPI Payment ID:* `{UPI_ID}`\n\n"
-        f"📌 *एक्टिवेशन प्रक्रिया (1 मिनट):*\n"
-        f"1. ऊपर दी गई UPI ID पर *₹{VIP_PRICE}* पेमेंट करें।\n"
-        f"2. पेमेंट का **स्क्रीनशॉट सीधे इसी बॉट चैट में भेज दें**।\n"
-        f"3. वेरिफिकेशन होते ही आपका VIP पास अपने-आप चालू हो जाएगा!\n\n"
-        f"💬 सहायता के लिए संपर्क: {SUPPORT_USERNAME}"
+        f"• ✅ Unlimited Daily (25Q) &amp; Grand Mock Tests (100Q)\n\n"
+        f"📷 <b>ऊपर दिए QR कोड को स्कैन करें या नीचे लिंक/बटन से सीधे पेमेंट करें:</b>\n"
+        f"{upi_line}\n"
+        f"📌 <b>एक्टिवेशन (1 मिनट):</b>\n"
+        f"1. PhonePe / GPay / Paytm से <b>₹{VIP_PRICE}</b> पेमेंट करें।\n"
+        f"2. पेमेंट का <b>स्क्रीनशॉट सीधे इसी बॉट चैट में भेज दें</b>।\n"
+        f"3. वेरिफिकेशन होते ही VIP पास तुरंत चालू हो जाएगा!\n\n"
+        f"💬 सहायता: {esc_support}"
     )
 
 
-def _vip_offer_markup() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("💳 पेमेंट स्क्रीनशॉट कैसे भेजें?", callback_data="vip_howto")]]
+def _vip_offer_markup(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
+    rows = []
+    pay_link = build_pay_link(user_id)
+    if pay_link:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"💳 Pay ₹{VIP_PRICE} (PhonePe / GPay / Paytm)",
+                    url=pay_link,
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton("📸 पेमेंट स्क्रीनशॉट कैसे भेजें?", callback_data="vip_howto")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_vip_offer(
+    message,
+    user_id: Optional[int] = None,
+    limit_reached: bool = False,
+    extra_note: str = "",
+):
+    caption_html = _vip_offer_html(user_id=user_id, limit_reached=limit_reached, extra_note=extra_note)
+    markup = _vip_offer_markup(user_id=user_id)
+    qr_path = await get_vip_qr_file_path()
+
+    if qr_path and len(caption_html) <= 1020:
+        try:
+            with open(qr_path, "rb") as photo_file:
+                await message.reply_photo(
+                    photo=photo_file,
+                    caption=caption_html,
+                    reply_markup=markup,
+                    parse_mode="HTML",
+                )
+            return
+        except Exception as e:
+            logger.warning(f"Failed sending VIP QR photo, falling back to text: {e}")
+
+    await message.reply_text(
+        caption_html,
+        reply_markup=markup,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
     )
 
 
@@ -682,11 +823,7 @@ async def vip_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    await update.message.reply_text(
-        _vip_offer_text(limit_reached=False),
-        reply_markup=_vip_offer_markup(),
-        parse_mode="Markdown",
-    )
+    await send_vip_offer(update.message, user_id=user.id, limit_reached=False)
 
 
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1402,22 +1539,20 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         is_grand = data == "dm_mock_sunday"
         if is_grand and VIP_ENABLED and not is_vip_user(user_id):
-            await query.message.reply_text(
-                "🔒 *100 प्रश्नों का Full Grand Mock Test (DM में)* केवल *VIP Pass* छात्रों के लिए है।\n"
-                "_(रविवार शाम 7:00 PM को ग्रुप में होने वाला लाइव Grand Mock सभी के लिए फ्री है!)_\n\n"
-                + _vip_offer_text(limit_reached=False),
-                reply_markup=_vip_offer_markup(),
-                parse_mode="Markdown",
+            await send_vip_offer(
+                query.message,
+                user_id=user_id,
+                limit_reached=False,
+                extra_note=(
+                    "🔒 <b>100 प्रश्नों का Full Grand Mock Test (DM में)</b> केवल <b>VIP Pass</b> छात्रों के लिए है।\n"
+                    "<i>(रविवार शाम 7:00 PM को ग्रुप में होने वाला लाइव Grand Mock सभी के लिए फ्री है!)</i>"
+                ),
             )
             return
 
         allowed, _ = check_free_quota(user_id)
         if not allowed:
-            await query.message.reply_text(
-                _vip_offer_text(limit_reached=True),
-                reply_markup=_vip_offer_markup(),
-                parse_mode="Markdown",
-            )
+            await send_vip_offer(query.message, user_id=user_id, limit_reached=True)
             return
 
         spec = SUNDAY_MOCK_SPEC if is_grand else DAILY_MCQ_SPEC
@@ -1428,11 +1563,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ---- VIP Callbacks ----
     if data == "vip_open":
-        await query.message.reply_text(
-            _vip_offer_text(limit_reached=False),
-            reply_markup=_vip_offer_markup(),
-            parse_mode="Markdown",
-        )
+        await send_vip_offer(query.message, user_id=user_id, limit_reached=False)
         return
 
     if data == "vip_howto":
@@ -1544,11 +1675,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("sub_"):
         allowed, _ = check_free_quota(user_id)
         if not allowed:
-            await query.message.reply_text(
-                _vip_offer_text(limit_reached=True),
-                reply_markup=_vip_offer_markup(),
-                parse_mode="Markdown",
-            )
+            await send_vip_offer(query.message, user_id=user_id, limit_reached=True)
             return
 
         payload = data.replace("sub_", "")
@@ -1923,6 +2050,100 @@ async def health_check(request):
     return web.Response(text="The Professor UPSSSC JE Bot is Running 24/7!")
 
 
+async def upi_pay_redirect_page(request):
+    """
+    Mobile-friendly UPI intent bridge page (/pay).
+    Telegram blocks raw upi:// URLs inside inline buttons, so this HTTPS route
+    immediately launches PhonePe / Google Pay / Paytm / BHIM via deep link
+    and provides 1-tap buttons + QR fallback.
+    """
+    uid_raw = (request.query.get("uid") or "").strip()
+    uid_int = int(uid_raw) if uid_raw.isdigit() else None
+
+    upi_query = build_upi_query(uid_int)
+    upi_generic = f"upi://pay?{upi_query}"
+    upi_phonepe = f"phonepe://pay?{upi_query}"
+    upi_gpay = f"tez://upi/pay?{upi_query}"
+    upi_paytm = f"paytmmp://pay?{upi_query}"
+    qr_url = _qr_image_url_for_upi()
+
+    esc_upi = html.escape(UPI_ID)
+    esc_name = html.escape(UPI_NAME)
+    esc_dur = html.escape(_vip_duration_label(VIP_DAYS))
+    esc_generic = html.escape(upi_generic, quote=True)
+    esc_phonepe = html.escape(upi_phonepe, quote=True)
+    esc_gpay = html.escape(upi_gpay, quote=True)
+    esc_paytm = html.escape(upi_paytm, quote=True)
+    esc_qr = html.escape(qr_url, quote=True)
+    js_generic = json.dumps(upi_generic)
+    js_upi_id = json.dumps(UPI_ID)
+
+    page_html = f"""<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pay ₹{VIP_PRICE} — {esc_name}</title>
+  <style>
+    * {{ box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }}
+    body {{ margin: 0; background: #0f172a; color: #f8fafc; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }}
+    .card {{ width: 100%; max-width: 420px; background: #1e293b; border-radius: 18px; padding: 22px; box-shadow: 0 20px 40px rgba(0,0,0,0.45); text-align: center; border: 1px solid #334155; }}
+    h1 {{ font-size: 20px; margin: 0 0 6px; color: #facc15; }}
+    .sub {{ font-size: 14px; color: #cbd5e1; margin-bottom: 16px; }}
+    .amt {{ font-size: 32px; font-weight: 800; color: #4ade80; margin: 6px 0 14px; }}
+    .btn {{ display: block; width: 100%; padding: 13px 16px; margin: 10px 0; border-radius: 12px; text-decoration: none; font-weight: 700; font-size: 15px; color: #fff; border: none; cursor: pointer; }}
+    .btn-main {{ background: #16a34a; }}
+    .btn-pp {{ background: #5f259f; }}
+    .btn-gp {{ background: #1a73e8; }}
+    .btn-ptm {{ background: #00baf2; color: #0b1324; }}
+    .btn-copy {{ background: #334155; color: #f8fafc; }}
+    .upi-box {{ background: #0f172a; padding: 10px 12px; border-radius: 10px; font-family: monospace; font-size: 15px; margin: 12px 0 8px; border: 1px dashed #475569; word-break: break-all; }}
+    .qr-wrap {{ margin: 16px auto 10px; background: #fff; padding: 10px; border-radius: 12px; width: 210px; }}
+    .qr-wrap img {{ width: 190px; height: 190px; display: block; }}
+    .note {{ font-size: 12.5px; color: #94a3b8; margin-top: 12px; line-height: 1.5; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>👑 {esc_name} — VIP Pass</h1>
+    <div class="sub">वैधता: {esc_dur}</div>
+    <div class="amt">₹{VIP_PRICE}</div>
+
+    <a class="btn btn-main" href="{esc_generic}">⚡ किसी भी UPI ऐप से पेमेंट करें</a>
+    <a class="btn btn-pp" href="{esc_phonepe}">🟣 PhonePe से पेमेंट करें</a>
+    <a class="btn btn-gp" href="{esc_gpay}">🔵 Google Pay (GPay) से पेमेंट करें</a>
+    <a class="btn btn-ptm" href="{esc_paytm}">🩵 Paytm से पेमेंट करें</a>
+
+    <div class="upi-box">{esc_upi}</div>
+    <button class="btn btn-copy" onclick="copyUpi()">📋 UPI ID कॉपी करें</button>
+
+    <div class="qr-wrap">
+      <img src="{esc_qr}" alt="UPI QR Code" />
+    </div>
+    <div class="note">
+      पेमेंट पूरा होने के बाद स्क्रीनशॉट लेकर वापस Telegram बॉट में भेज दें — आपका VIP पास 1 मिनट में एक्टिवेट हो जाएगा।
+    </div>
+  </div>
+  <script>
+    function copyUpi() {{
+      const txt = {js_upi_id};
+      if (navigator.clipboard) {{
+        navigator.clipboard.writeText(txt).then(() => alert("UPI ID कॉपी हो गई: " + txt));
+      }} else {{
+        prompt("UPI ID कॉपी करें:", txt);
+      }}
+    }}
+    window.addEventListener("load", function() {{
+      setTimeout(function() {{
+        window.location.href = {js_generic};
+      }}, 350);
+    }});
+  </script>
+</body>
+</html>"""
+    return web.Response(text=page_html, content_type="text/html")
+
+
 async def main():
     await sync_load_leaderboard()
     await sync_load_vips()
@@ -1970,6 +2191,7 @@ async def main():
 
     web_app = web.Application()
     web_app.router.add_get("/", health_check)
+    web_app.router.add_get("/pay", upi_pay_redirect_page)
     runner = web.AppRunner(web_app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
