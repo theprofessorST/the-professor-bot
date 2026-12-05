@@ -1,15 +1,22 @@
 import os
+import io
 import json
 import random
 import asyncio
 import datetime
 import logging
+import html
+import hashlib
+import struct
+import zlib
+import urllib.parse
 from typing import Dict, List, Optional, Set, Tuple
 import pytz
 import aiohttp
 from aiohttp import web
 from telegram import (
     Update,
+    BotCommand,
     ReplyKeyboardMarkup,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -42,7 +49,7 @@ logger = logging.getLogger("professor_je_bot")
 
 # ================= CONFIGURATION (Render Environment Variables) =================
 TOKEN = os.getenv("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
-SHEET_URL = os.getenv("SHEET_WEBAPP_URL", "YOUR_GOOGLE_APPS_SCRIPT_URL")
+SHEET_URL = os.getenv("SHEET_WEBAPP_URL", "YOUR_GOOGLE_APPS_SCRIPT_URL").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0").strip() or "0")
 RAW_GROUP_IDS = os.getenv("GROUP_CHAT_ID", "") or os.getenv("GROUP_CHAT_IDS", "")
 NETLIFY_PREDICTOR_URL = os.getenv("PREDICTOR_URL", "https://your-upsssc-predictor.netlify.app")
@@ -66,11 +73,16 @@ VIP_PRICE = int(os.getenv("VIP_PRICE", "159"))
 VIP_DAYS = int(os.getenv("VIP_DAYS", "365"))
 UPI_ID = os.getenv("UPI_ID", "theprofessorst@ybl").strip()
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@theprofessorST").strip()
+UPI_NAME = os.getenv("UPI_NAME", "The Professor JE").strip()
+VIP_QR_URL = os.getenv("VIP_QR_URL", "").strip()
+PUBLIC_BASE_URL = (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+
+# Default Per-Group Timings (Override anytime per group via /setdaily & /setsunday or Group_Schedules Sheet)
+DEFAULT_DAILY_TIME = os.getenv("DEFAULT_DAILY_TIME", "21:00").strip()
+DEFAULT_SUNDAY_TIME = os.getenv("DEFAULT_SUNDAY_TIME", "19:00").strip()
 
 # Exam Schedule Distributions
-# Daily 9:00 PM MCQ: 25Q (12 Civil + 5 Computer + 8 UP GS & UP Current Affairs), +1 / 0
 DAILY_MCQ_SPEC = {"civil": 12, "computer": 5, "upgs": 8, "neg_mark": 0.0, "title": "DAILY MCQ TEST (25Q)"}
-# Sunday 7:00 PM Grand Mock: 100Q (65 Civil + 15 Computer + 20 UP GS & UP Current Affairs), +1 / -0.25
 SUNDAY_MOCK_SPEC = {"civil": 65, "computer": 15, "upgs": 20, "neg_mark": 0.25, "title": "SUNDAY GRAND MOCK TEST (100Q)"}
 
 COMPUTER_SUBJECT = "Computer Knowledge"
@@ -78,6 +90,321 @@ UP_GS_SUBJECTS = {"UP General Knowledge", "UP Current Affairs", "Current Affairs
 # ================================================================================
 
 os.makedirs(TMP_PDF_DIR, exist_ok=True)
+
+
+# ==================== PURE-PYTHON OFFLINE QR CODE PNG GENERATOR ====================
+_QR_M_SPECS = {
+    1:  (26,  10, 1, 16, 0,  0, []),
+    2:  (44,  16, 1, 28, 0,  0, [6, 18]),
+    3:  (70,  26, 1, 44, 0,  0, [6, 22]),
+    4:  (100, 18, 2, 32, 0,  0, [6, 26]),
+    5:  (134, 24, 2, 43, 0,  0, [6, 30]),
+    6:  (172, 16, 4, 27, 0,  0, [6, 34]),
+    7:  (196, 18, 4, 31, 0,  0, [6, 22, 38]),
+    8:  (242, 22, 2, 38, 2, 39, [6, 24, 42]),
+    9:  (292, 22, 3, 36, 2, 37, [6, 26, 46]),
+    10: (346, 26, 4, 43, 1, 44, [6, 28, 50]),
+}
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x_gf = 1
+for _idx_gf in range(255):
+    _GF_EXP[_idx_gf] = _x_gf
+    _GF_LOG[_x_gf] = _idx_gf
+    _x_gf <<= 1
+    if _x_gf & 0x100:
+        _x_gf ^= 0x11D
+for _idx_gf in range(255, 512):
+    _GF_EXP[_idx_gf] = _GF_EXP[_idx_gf - 255]
+
+
+def _gf_mul(a: int, b: int) -> int:
+    return 0 if (a == 0 or b == 0) else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_encode(data: List[int], ec_len: int) -> List[int]:
+    poly = [1]
+    for i in range(ec_len):
+        nxt = [0] * (len(poly) + 1)
+        factor = _GF_EXP[i]
+        for j, coeff in enumerate(poly):
+            nxt[j] ^= coeff
+            nxt[j + 1] ^= _gf_mul(coeff, factor)
+        poly = nxt
+    rem = list(data) + [0] * ec_len
+    for i in range(len(data)):
+        coef = rem[i]
+        if coef != 0:
+            for j in range(1, len(poly)):
+                rem[i + j] ^= _gf_mul(poly[j], coef)
+    return rem[len(data):]
+
+
+def _bch_format(data5: int) -> int:
+    v = data5 << 10
+    for i in range(4, -1, -1):
+        if v & (1 << (i + 10)):
+            v ^= 0x537 << i
+    return ((data5 << 10) | v) ^ 0x5412
+
+
+def _bch_version(ver: int) -> int:
+    v = ver << 12
+    for i in range(5, -1, -1):
+        if v & (1 << (i + 12)):
+            v ^= 0x1F25 << i
+    return (ver << 12) | v
+
+
+def _make_qr_matrix(text: str) -> List[List[int]]:
+    payload = text.encode("utf-8")
+    ver = None
+    for v in range(1, 11):
+        _, _, b1, d1, b2, d2, _ = _QR_M_SPECS[v]
+        total_data = b1 * d1 + b2 * d2
+        cc_bits = 8 if v <= 9 else 16
+        if 4 + cc_bits + 8 * len(payload) <= total_data * 8:
+            ver = v
+            break
+    if ver is None:
+        raise ValueError("QR payload too long")
+
+    _, ec_len, b1, d1, b2, d2, aligns = _QR_M_SPECS[ver]
+    total_data = b1 * d1 + b2 * d2
+    cc_bits = 8 if ver <= 9 else 16
+
+    bits: List[int] = []
+
+    def push_bits(val: int, count: int):
+        for sh in range(count - 1, -1, -1):
+            bits.append((val >> sh) & 1)
+
+    push_bits(0b0100, 4)
+    push_bits(len(payload), cc_bits)
+    for byte in payload:
+        push_bits(byte, 8)
+    push_bits(0, min(4, total_data * 8 - len(bits)))
+    while len(bits) % 8 != 0:
+        bits.append(0)
+
+    data_bytes = []
+    for i in range(0, len(bits), 8):
+        b = 0
+        for j in range(8):
+            b = (b << 1) | bits[i + j]
+        data_bytes.append(b)
+
+    pad_cycle = (0xEC, 0x11)
+    p_idx = 0
+    while len(data_bytes) < total_data:
+        data_bytes.append(pad_cycle[p_idx & 1])
+        p_idx += 1
+
+    data_blocks, ec_blocks = [], []
+    offset = 0
+    for _ in range(b1):
+        blk = data_bytes[offset:offset + d1]
+        offset += d1
+        data_blocks.append(blk)
+        ec_blocks.append(_rs_encode(blk, ec_len))
+    for _ in range(b2):
+        blk = data_bytes[offset:offset + d2]
+        offset += d2
+        data_blocks.append(blk)
+        ec_blocks.append(_rs_encode(blk, ec_len))
+
+    codewords = []
+    max_d = max(len(b) for b in data_blocks)
+    for i in range(max_d):
+        for blk in data_blocks:
+            if i < len(blk):
+                codewords.append(blk[i])
+    for i in range(ec_len):
+        for blk in ec_blocks:
+            codewords.append(blk[i])
+
+    bitstream = [(cw >> sh) & 1 for cw in codewords for sh in range(7, -1, -1)]
+
+    size = 17 + 4 * ver
+    grid = [[0] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def set_func(r: int, c: int, val: int):
+        if 0 <= r < size and 0 <= c < size:
+            grid[r][c] = val
+            is_func[r][c] = True
+
+    def place_finder(top: int, left: int):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = top + dr, left + dc
+                if not (0 <= r < size and 0 <= c < size):
+                    continue
+                if 0 <= dr <= 6 and 0 <= dc <= 6:
+                    dark = dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
+                    set_func(r, c, 1 if dark else 0)
+                else:
+                    set_func(r, c, 0)
+
+    place_finder(0, 0)
+    place_finder(0, size - 7)
+    place_finder(size - 7, 0)
+
+    for ar in aligns:
+        for ac in aligns:
+            if (ar == 6 and ac == 6) or (ar == 6 and ac == size - 7) or (ar == size - 7 and ac == 6):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    set_func(ar + dr, ac + dc, 1 if max(abs(dr), abs(dc)) != 1 else 0)
+
+    for i in range(8, size - 8):
+        val = 1 if i % 2 == 0 else 0
+        if not is_func[6][i]:
+            set_func(6, i, val)
+        if not is_func[i][6]:
+            set_func(i, 6, val)
+
+    set_func(4 * ver + 9, 8, 1)
+    for i in range(9):
+        if not is_func[8][i]:
+            set_func(8, i, 0)
+        if not is_func[i][8]:
+            set_func(i, 8, 0)
+    for i in range(8):
+        if not is_func[8][size - 1 - i]:
+            set_func(8, size - 1 - i, 0)
+        if not is_func[size - 1 - i][8]:
+            set_func(size - 1 - i, 8, 0)
+
+    if ver >= 7:
+        vbits = _bch_version(ver)
+        for i in range(18):
+            bit = (vbits >> i) & 1
+            r, c = i // 3, size - 11 + (i % 3)
+            set_func(r, c, bit)
+            set_func(c, r, bit)
+
+    b_idx = 0
+    upward = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        for r in (range(size - 1, -1, -1) if upward else range(size)):
+            for dc in (0, -1):
+                c = col + dc
+                if not is_func[r][c]:
+                    grid[r][c] = bitstream[b_idx] if b_idx < len(bitstream) else 0
+                    b_idx += 1
+        upward = not upward
+        col -= 2
+
+    masks = [
+        lambda r, c: (r + c) % 2 == 0,
+        lambda r, c: r % 2 == 0,
+        lambda r, c: c % 3 == 0,
+        lambda r, c: (r + c) % 3 == 0,
+        lambda r, c: (r // 2 + c // 3) % 2 == 0,
+        lambda r, c: (r * c) % 2 + (r * c) % 3 == 0,
+        lambda r, c: ((r * c) % 2 + (r * c) % 3) % 2 == 0,
+        lambda r, c: ((r + c) % 2 + (r * c) % 3) % 2 == 0,
+    ]
+
+    def write_format(mat, mask_id: int):
+        fmt = _bch_format((0b00 << 3) | mask_id)
+        for i in range(6):
+            mat[8][i] = (fmt >> (14 - i)) & 1
+        mat[8][7] = (fmt >> 8) & 1
+        mat[8][8] = (fmt >> 7) & 1
+        mat[7][8] = (fmt >> 6) & 1
+        for i in range(6):
+            mat[5 - i][8] = (fmt >> (5 - i)) & 1
+        for i in range(8):
+            mat[8][size - 1 - i] = (fmt >> i) & 1
+        for i in range(7):
+            mat[size - 7 + i][8] = (fmt >> (14 - i)) & 1
+
+    def penalty(mat) -> int:
+        score = 0
+        for r in range(size):
+            rv, rl = mat[r][0], 1
+            for c in range(1, size):
+                if mat[r][c] == rv:
+                    rl += 1
+                else:
+                    if rl >= 5:
+                        score += 3 + (rl - 5)
+                    rv, rl = mat[r][c], 1
+            if rl >= 5:
+                score += 3 + (rl - 5)
+        for c in range(size):
+            rv, rl = mat[0][c], 1
+            for r in range(1, size):
+                if mat[r][c] == rv:
+                    rl += 1
+                else:
+                    if rl >= 5:
+                        score += 3 + (rl - 5)
+                    rv, rl = mat[r][c], 1
+            if rl >= 5:
+                score += 3 + (rl - 5)
+        for r in range(size - 1):
+            for c in range(size - 1):
+                v = mat[r][c]
+                if v == mat[r][c + 1] == mat[r + 1][c] == mat[r + 1][c + 1]:
+                    score += 3
+        dark = sum(sum(row) for row in mat)
+        score += (abs((dark * 100 // (size * size)) - 50) // 5) * 10
+        return score
+
+    best_mat, best_pen = None, 10**9
+    for m_id, m_fn in enumerate(masks):
+        cand = [row[:] for row in grid]
+        for r in range(size):
+            for c in range(size):
+                if not is_func[r][c] and m_fn(r, c):
+                    cand[r][c] ^= 1
+        write_format(cand, m_id)
+        p = penalty(cand)
+        if p < best_pen:
+            best_pen, best_mat = p, cand
+    return best_mat
+
+
+def generate_qr_png_bytes(text: str, scale: int = 10, border: int = 4) -> bytes:
+    mat = _make_qr_matrix(text)
+    n = len(mat)
+    img_size = (n + 2 * border) * scale
+    raw_rows = []
+    white_row = bytes([0] + [255] * img_size)
+    for _ in range(border * scale):
+        raw_rows.append(white_row)
+    for r in range(n):
+        row_pixels = bytearray([0])
+        row_pixels.extend([255] * (border * scale))
+        for c in range(n):
+            row_pixels.extend([0 if mat[r][c] else 255] * scale)
+        row_pixels.extend([255] * (border * scale))
+        row_bytes = bytes(row_pixels)
+        for _ in range(scale):
+            raw_rows.append(row_bytes)
+    for _ in range(border * scale):
+        raw_rows.append(white_row)
+
+    def png_chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", img_size, img_size, 8, 0, 0, 0, 0)
+    idat = zlib.compress(b"".join(raw_rows), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", idat)
+        + png_chunk(b"IEND", b"")
+    )
+# ==================================================================================
 
 
 def _parse_group_ids(raw: str) -> Set[int]:
@@ -95,36 +422,87 @@ def _parse_group_ids(raw: str) -> Set[int]:
     return ids
 
 
-def load_active_groups() -> Set[int]:
-    groups = _parse_group_ids(RAW_GROUP_IDS)
+def normalize_time_str(raw: str) -> Optional[str]:
+    """Parses HH:MM (24-hour) or 'off'. Returns normalized 'HH:MM' or 'OFF', else None."""
+    val = str(raw or "").strip().upper()
+    if val in ("OFF", "NONE", "DISABLE", "0", "NO"):
+        return "OFF"
+    if ":" not in val:
+        return None
+    parts = val.split(":", 1)
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    hh, mm = int(parts[0]), int(parts[1])
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return f"{hh:02d}:{mm:02d}"
+    return None
+
+
+ENV_GROUP_IDS = _parse_group_ids(RAW_GROUP_IDS)
+GROUP_CONFIGS: Dict[int, dict] = {}
+
+
+def _ensure_group_config(gid: int, default_active: bool = True, name: str = "") -> dict:
+    if gid not in GROUP_CONFIGS:
+        GROUP_CONFIGS[gid] = {
+            "name": name,
+            "active": default_active,
+            "daily_time": DEFAULT_DAILY_TIME,
+            "sunday_time": DEFAULT_SUNDAY_TIME,
+            "allow_subject": False,
+        }
+    elif name and not GROUP_CONFIGS[gid].get("name"):
+        GROUP_CONFIGS[gid]["name"] = name
+    return GROUP_CONFIGS[gid]
+
+
+def _init_local_groups():
+    for gid in ENV_GROUP_IDS:
+        _ensure_group_config(gid, default_active=True)
     if os.path.exists(GROUPS_FILE):
         try:
             with open(GROUPS_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-                if isinstance(saved, dict):
-                    for g in saved.get("added", []):
-                        groups.add(int(g))
-                    for g in saved.get("removed", []):
-                        groups.discard(int(g))
+                if isinstance(saved, dict) and "configs" in saved:
+                    for gid_str, cfg in saved["configs"].items():
+                        try:
+                            gid = int(gid_str)
+                            GROUP_CONFIGS[gid] = {
+                                "name": str(cfg.get("name", "")),
+                                "active": bool(cfg.get("active", True)),
+                                "daily_time": normalize_time_str(cfg.get("daily_time", DEFAULT_DAILY_TIME)) or DEFAULT_DAILY_TIME,
+                                "sunday_time": normalize_time_str(cfg.get("sunday_time", DEFAULT_SUNDAY_TIME)) or DEFAULT_SUNDAY_TIME,
+                                "allow_subject": bool(cfg.get("allow_subject", False)),
+                            }
+                        except ValueError:
+                            continue
         except Exception as e:
-            logger.warning(f"Groups file load error: {e}")
-    return groups
+            logger.warning(f"Local groups load error: {e}")
 
 
-def _save_group_overrides(added: Set[int], removed: Set[int]):
+def _save_local_groups():
     try:
         tmp = f"{GROUPS_FILE}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"added": sorted(added), "removed": sorted(removed)}, f, indent=2)
+            json.dump({"configs": {str(k): v for k, v in GROUP_CONFIGS.items()}}, f, ensure_ascii=False, indent=2)
         os.replace(tmp, GROUPS_FILE)
     except Exception as e:
-        logger.warning(f"Groups file save error: {e}")
+        logger.warning(f"Local groups save error: {e}")
 
 
-ENV_GROUP_IDS = _parse_group_ids(RAW_GROUP_IDS)
-ACTIVE_GROUPS: Set[int] = load_active_groups()
-GROUP_ADDED_RUNTIME: Set[int] = ACTIVE_GROUPS - ENV_GROUP_IDS
-GROUP_REMOVED_RUNTIME: Set[int] = ENV_GROUP_IDS - ACTIVE_GROUPS
+def get_active_group_ids() -> Set[int]:
+    return {gid for gid, cfg in GROUP_CONFIGS.items() if cfg.get("active", False)}
+
+
+def is_group_active(gid: int) -> bool:
+    return bool(GROUP_CONFIGS.get(gid, {}).get("active", False))
+
+
+def is_group_subject_allowed(gid: int) -> bool:
+    return bool(GROUP_CONFIGS.get(gid, {}).get("allow_subject", False))
+
+
+_init_local_groups()
 
 
 def is_admin(user_id: int) -> bool:
@@ -144,18 +522,18 @@ def load_questions_bank(path: str = QUESTIONS_FILE) -> List[dict]:
 
 QUESTIONS: List[dict] = load_questions_bank()
 
-USER_CACHE: Dict[int, dict] = {}         # {user_id: {"name": str, "correct": int, "total": int}}
-VIP_CACHE: Dict[int, dict] = {}          # {user_id: {"name": str, "plan": str, "expiry": "YYYY-MM-DD", "status": str}}
-BLOCKED_SIGS: Set[str] = set()           # Signatures blocked via Report -> Delete & Block
-DAILY_USAGE: Dict[int, dict] = {}        # {user_id: {"date": "YYYY-MM-DD", "count": int}}
-USER_SEEN: Dict[int, Set[str]] = {}      # {user_id: set(question_signatures)}
-USER_LANG: Dict[int, str] = {}           # {user_id: "bi" | "hi" | "en"}
-SUBJECT_SESSIONS: Dict[int, dict] = {}   # {user_id: {"cat": str, "subject": str, "correct": int, "wrong": int, "total": int, "active": bool}}
-ACTIVE_POLLS: Dict[str, dict] = {}       # {poll_id: {"correct_id": int, "chat_id": int, "is_live": bool, "user_id": int, "subject": str}}
-LIVE_TESTS: Dict[int, dict] = {}         # {chat_id: {"scores": {}, "active": bool, "neg_mark": float, "stop_requested": bool, "title": str}}
+USER_CACHE: Dict[int, dict] = {}
+VIP_CACHE: Dict[int, dict] = {}
+BLOCKED_SIGS: Set[str] = set()
+DAILY_USAGE: Dict[int, dict] = {}
+USER_SEEN: Dict[int, Set[str]] = {}
+USER_LANG: Dict[int, str] = {}
+SUBJECT_SESSIONS: Dict[Tuple[int, int], dict] = {}
+ACTIVE_POLLS: Dict[str, dict] = {}
+LIVE_TESTS: Dict[int, dict] = {}
 REFILL_LOCKS: Dict[Tuple[str, str], asyncio.Lock] = {}
+SCHEDULE_FIRED: Dict[Tuple[int, str], str] = {}
 
-# Report cache: maps short ID -> question dict + reporter tracking
 SENT_QUESTION_MAP: Dict[str, dict] = {}
 REPORTED_BY_USER: Set[Tuple[int, str]] = set()
 _Q_TOKEN_COUNTER = 0
@@ -206,7 +584,6 @@ def _register_sent_question(q: dict) -> str:
     _Q_TOKEN_COUNTER += 1
     qid = str(_Q_TOKEN_COUNTER)
     SENT_QUESTION_MAP[qid] = q
-    # Keep memory bounded (~2500 latest polls)
     if len(SENT_QUESTION_MAP) > 2500:
         oldest_key = next(iter(SENT_QUESTION_MAP))
         SENT_QUESTION_MAP.pop(oldest_key, None)
@@ -279,116 +656,268 @@ def check_free_quota(user_id: int) -> Tuple[bool, int]:
     return remaining > 0, remaining
 
 
-def _vip_offer_text(limit_reached: bool = False) -> str:
+def build_upi_query(user_id: Optional[int] = None) -> str:
+    note = f"The Professor VIP {VIP_DAYS}D" + (f" UID {user_id}" if user_id else "")
+    params = {
+        "pa": UPI_ID,
+        "pn": UPI_NAME,
+        "am": str(VIP_PRICE),
+        "cu": "INR",
+        "tn": note,
+    }
+    return urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+
+def build_upi_uri(user_id: Optional[int] = None) -> str:
+    return f"upi://pay?{build_upi_query(user_id)}"
+
+
+def build_pay_link(user_id: Optional[int] = None) -> str:
+    if not PUBLIC_BASE_URL.startswith("http"):
+        return ""
+    suffix = f"?uid={user_id}" if user_id else ""
+    return f"{PUBLIC_BASE_URL}/pay{suffix}"
+
+
+def get_vip_qr_png_bytes(user_id: Optional[int] = None) -> bytes:
+    if os.path.exists("vip_qr.png") and os.path.getsize("vip_qr.png") > 100:
+        try:
+            with open("vip_qr.png", "rb") as f:
+                return f.read()
+        except Exception:
+            pass
+    return generate_qr_png_bytes(build_upi_uri(user_id), scale=10, border=4)
+
+
+def _vip_offer_html(
+    user_id: Optional[int] = None,
+    limit_reached: bool = False,
+    extra_note: str = "",
+) -> str:
+    esc_upi = html.escape(UPI_ID)
+    esc_support = html.escape(SUPPORT_USERNAME)
+    dur_label = html.escape(_vip_duration_label(VIP_DAYS))
+    pay_link = build_pay_link(user_id)
+
+    prefix = f"{extra_note}\n\n" if extra_note else ""
     header = (
-        f"🔒 *आज की फ्री लिमिट ({FREE_DAILY_LIMIT}/{FREE_DAILY_LIMIT} प्रश्न) पूरी हो गई है!*\n\n"
+        f"🔒 <b>आज की फ्री लिमिट ({FREE_DAILY_LIMIT}/{FREE_DAILY_LIMIT} प्रश्न) पूरी हो गई है!</b>\n\n"
         if limit_reached
-        else "👑 *The Professor — UPSSSC JE VIP Pass*\n\n"
+        else "👑 <b>The Professor — UPSSSC JE VIP Pass</b>\n\n"
     )
+
+    if pay_link:
+        esc_link = html.escape(pay_link, quote=True)
+        upi_line = (
+            f"💳 <b>UPI Payment ID:</b> <a href=\"{esc_link}\">{esc_upi}</a> <i>(क्लिक करें)</i>\n"
+            f"📋 कॉपी करें: <code>{esc_upi}</code>\n"
+        )
+    else:
+        upi_line = f"💳 <b>UPI Payment ID:</b> <code>{esc_upi}</code>\n"
+
     return (
-        f"{header}"
-        f"अनलिमिटेड तैयारी के लिए *VIP Pass* एक्टिवेट करें:\n"
-        f"• 💰 शुल्क: *₹{VIP_PRICE} केवल*\n"
-        f"• ⏳ वैधता: *{_vip_duration_label(VIP_DAYS)}*\n"
+        f"{prefix}{header}"
+        f"अनलिमिटेड तैयारी के लिए <b>VIP Pass</b> एक्टिवेट करें:\n"
+        f"• 💰 शुल्क: <b>₹{VIP_PRICE} केवल</b> | ⏳ वैधता: <b>{dur_label}</b>\n"
         f"• ✅ सभी Civil + Computer + UP GS में Unlimited Bilingual MCQs\n"
-        f"• ✅ Unlimited Daily (25Q) & Full Grand Mock Tests (100Q)\n\n"
-        f"💳 *UPI Payment ID:* `{UPI_ID}`\n\n"
-        f"📌 *एक्टिवेशन प्रक्रिया (1 मिनट):*\n"
-        f"1. ऊपर दी गई UPI ID पर *₹{VIP_PRICE}* पेमेंट करें।\n"
-        f"2. पेमेंट का **स्क्रीनशॉट सीधे इसी बॉट चैट में भेज दें**।\n"
-        f"3. वेरिफिकेशन होते ही आपका VIP पास अपने-आप चालू हो जाएगा!\n\n"
-        f"💬 सहायता के लिए संपर्क: {SUPPORT_USERNAME}"
+        f"• ✅ Unlimited Daily (25Q) &amp; Grand Mock Tests (100Q)\n\n"
+        f"📷 <b>ऊपर दिए QR कोड को स्कैन करें या नीचे लिंक/बटन से सीधे पेमेंट करें:</b>\n"
+        f"{upi_line}\n"
+        f"📌 <b>एक्टिवेशन (1 मिनट):</b>\n"
+        f"1. PhonePe / GPay / Paytm से <b>₹{VIP_PRICE}</b> पेमेंट करें।\n"
+        f"2. पेमेंट का <b>स्क्रीनशॉट सीधे इसी बॉट चैट में भेज दें</b>।\n"
+        f"3. वेरिफिकेशन होते ही VIP पास तुरंत चालू हो जाएगा!\n\n"
+        f"💬 सहायता: {esc_support}"
     )
 
 
-def _vip_offer_markup() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("💳 पेमेंट स्क्रीनशॉट कैसे भेजें?", callback_data="vip_howto")]]
-    )
+def _vip_offer_markup(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
+    rows = []
+    pay_link = build_pay_link(user_id)
+    if pay_link:
+        rows.append(
+            [InlineKeyboardButton(f"💳 Pay ₹{VIP_PRICE} (PhonePe / GPay / Paytm)", url=pay_link)]
+        )
+    rows.append([InlineKeyboardButton("📸 पेमेंट स्क्रीनशॉट कैसे भेजें?", callback_data="vip_howto")])
+    return InlineKeyboardMarkup(rows)
 
 
-# -------------------- GOOGLE SHEET SYNC HELPERS --------------------
-async def sync_load_leaderboard():
-    if not SHEET_URL.startswith("http"):
+async def send_vip_offer(
+    message,
+    user_id: Optional[int] = None,
+    limit_reached: bool = False,
+    extra_note: str = "",
+):
+    caption_html = _vip_offer_html(user_id=user_id, limit_reached=limit_reached, extra_note=extra_note)
+    markup = _vip_offer_markup(user_id=user_id)
+
+    try:
+        png_bytes = get_vip_qr_png_bytes(user_id=user_id)
+        bio = io.BytesIO(png_bytes)
+        bio.name = "vip_qr.png"
+        if len(caption_html) <= 1024:
+            await message.reply_photo(
+                photo=bio,
+                caption=caption_html,
+                reply_markup=markup,
+                parse_mode="HTML",
+            )
+        else:
+            await message.reply_photo(
+                photo=bio,
+                caption=f"📷 <b>Scan QR to Pay ₹{VIP_PRICE} ({html.escape(UPI_ID)})</b>",
+                parse_mode="HTML",
+            )
+            await message.reply_text(
+                caption_html,
+                reply_markup=markup,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
         return
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f"{SHEET_URL}?action=get_all", timeout=10) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    if isinstance(data, dict):
-                        for uid_str, info in data.items():
-                            try:
-                                USER_CACHE[int(uid_str)] = info
-                            except ValueError:
-                                continue
-                        logger.info(f"Google Sheet से {len(USER_CACHE)} यूज़र्स का डेटा लोड हुआ।")
     except Exception as e:
-        logger.warning(f"Sheet Load Error: {e}")
+        logger.warning(f"Failed sending VIP QR photo: {e}")
+
+    await message.reply_text(
+        caption_html,
+        reply_markup=markup,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
 
 
-async def sync_load_vips() -> int:
+# -------------------- VERIFIED GOOGLE SHEET SYNC HELPERS --------------------
+async def _sheet_request(params: Dict[str, str], timeout: int = 12) -> Tuple[bool, dict, str]:
     if not SHEET_URL.startswith("http"):
-        return 0
+        return False, {}, "SHEET_WEBAPP_URL Render Environment में सेट नहीं है।"
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(f"{SHEET_URL}?action=get_vips", timeout=10) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    if isinstance(data, dict):
-                        VIP_CACHE.clear()
-                        for uid_str, info in data.items():
-                            try:
-                                VIP_CACHE[int(uid_str)] = info
-                            except ValueError:
-                                continue
-                        active_cnt = sum(1 for uid in VIP_CACHE if is_vip_user(uid))
-                        logger.info(f"Google Sheet (VIP_Users) से {len(VIP_CACHE)} रिकॉर्ड लोड हुए ({active_cnt} सक्रिय)।")
-                        return active_cnt
+            async with session.get(SHEET_URL, params=params, timeout=timeout, allow_redirects=True) as resp:
+                raw_text = await resp.text()
+                if resp.status != 200:
+                    return False, {}, f"HTTP {resp.status}"
+                stripped = raw_text.lstrip()
+                if stripped.startswith("<"):
+                    return (
+                        False,
+                        {},
+                        "Apps Script ने HTML/Login पेज लौटाया — Deploy में 'Who has access: Anyone' और '/exec' URL चेक करें।",
+                    )
+                data = json.loads(raw_text)
+                if not isinstance(data, dict):
+                    return False, {}, "Unexpected JSON response"
+                if data.get("ok") is False:
+                    return False, data, str(data.get("error", "Apps Script returned ok=false"))
+                return True, data, "OK"
     except Exception as e:
-        logger.warning(f"VIP Sheet Load Error: {e}")
-    return 0
+        return False, {}, str(e)
 
 
-async def sync_load_blocked() -> int:
-    if not SHEET_URL.startswith("http"):
-        return 0
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f"{SHEET_URL}?action=get_blocked", timeout=10) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    items = data.get("blocked", []) if isinstance(data, dict) else []
-                    for s in items:
-                        cleaned = str(s or "").strip().lower()
-                        if cleaned:
-                            BLOCKED_SIGS.add(cleaned)
-                    _purge_blocked_from_memory()
-                    logger.info(f"Google Sheet (Blocked_Questions) से {len(BLOCKED_SIGS)} ब्लॉक सवाल लोड हुए।")
-                    return len(BLOCKED_SIGS)
-    except Exception as e:
-        logger.warning(f"Blocked Sheet Load Error: {e}")
-    return 0
+async def sync_load_leaderboard():
+    ok, data, err = await _sheet_request({"action": "get_all"})
+    if not ok:
+        logger.warning(f"Sheet Load Leaderboard Error: {err}")
+        return
+    for uid_str, info in data.items():
+        if isinstance(info, dict):
+            try:
+                USER_CACHE[int(uid_str)] = info
+            except ValueError:
+                continue
+    logger.info(f"Google Sheet (Leaderboard) से {len(USER_CACHE)} यूज़र्स लोड हुए।")
 
 
-async def sync_block_question_to_sheet(sig: str, subject: str, question_text: str, reported_by: str):
+async def sync_load_vips() -> Tuple[bool, int, str]:
+    ok, data, err = await _sheet_request({"action": "get_vips"})
+    if not ok:
+        logger.warning(f"Sheet Load VIPs Error: {err}")
+        return False, 0, err
+    VIP_CACHE.clear()
+    for uid_str, info in data.items():
+        if isinstance(info, dict):
+            try:
+                VIP_CACHE[int(uid_str)] = info
+            except ValueError:
+                continue
+    active_cnt = sum(1 for uid in VIP_CACHE if is_vip_user(uid))
+    logger.info(f"Google Sheet (VIP_Users) से {len(VIP_CACHE)} रिकॉर्ड लोड हुए ({active_cnt} सक्रिय)।")
+    return True, active_cnt, "OK"
+
+
+async def sync_load_blocked() -> Tuple[bool, int, str]:
+    ok, data, err = await _sheet_request({"action": "get_blocked"})
+    if not ok:
+        logger.warning(f"Sheet Load Blocked Error: {err}")
+        return False, len(BLOCKED_SIGS), err
+    items = data.get("blocked", [])
+    for s in items:
+        cleaned = str(s or "").strip().lower()
+        if cleaned:
+            BLOCKED_SIGS.add(cleaned)
+    _purge_blocked_from_memory()
+    logger.info(f"Google Sheet (Blocked_Questions) से {len(BLOCKED_SIGS)} ब्लॉक सवाल लोड हुए।")
+    return True, len(BLOCKED_SIGS), "OK"
+
+
+async def sync_load_groups() -> Tuple[bool, int, str]:
+    ok, data, err = await _sheet_request({"action": "get_groups"})
+    if not ok:
+        logger.warning(f"Sheet Load Groups Error: {err}")
+        return False, len(get_active_group_ids()), err
+    raw_groups = data.get("groups", {})
+    if isinstance(raw_groups, dict):
+        for gid_str, cfg in raw_groups.items():
+            try:
+                gid = int(gid_str)
+                GROUP_CONFIGS[gid] = {
+                    "name": str(cfg.get("name", "")),
+                    "active": bool(cfg.get("active", True)),
+                    "daily_time": normalize_time_str(cfg.get("daily_time", DEFAULT_DAILY_TIME)) or DEFAULT_DAILY_TIME,
+                    "sunday_time": normalize_time_str(cfg.get("sunday_time", DEFAULT_SUNDAY_TIME)) or DEFAULT_SUNDAY_TIME,
+                    "allow_subject": bool(cfg.get("allow_subject", False)),
+                }
+            except ValueError:
+                continue
+        _save_local_groups()
+    active_cnt = len(get_active_group_ids())
+    logger.info(f"Google Sheet (Group_Schedules) से {len(GROUP_CONFIGS)} ग्रुप लोड हुए ({active_cnt} सक्रिय)।")
+    return True, active_cnt, "OK"
+
+
+async def sync_save_group_to_sheet(gid: int) -> Tuple[bool, str]:
+    cfg = _ensure_group_config(gid)
+    _save_local_groups()
+    ok, _, err = await _sheet_request(
+        {
+            "action": "save_group",
+            "group_id": str(gid),
+            "name": str(cfg.get("name", ""))[:80],
+            "active": "YES" if cfg.get("active", False) else "NO",
+            "daily_time": str(cfg.get("daily_time", DEFAULT_DAILY_TIME)),
+            "sunday_time": str(cfg.get("sunday_time", DEFAULT_SUNDAY_TIME)),
+            "allow_subject": "YES" if cfg.get("allow_subject", False) else "NO",
+        }
+    )
+    if not ok:
+        logger.warning(f"Group Sheet Save Error ({gid}): {err}")
+    return ok, err
+
+
+async def sync_block_question_to_sheet(sig: str, subject: str, question_text: str, reported_by: str) -> Tuple[bool, str]:
     BLOCKED_SIGS.add(sig)
     _purge_blocked_from_memory()
-    if not SHEET_URL.startswith("http"):
-        return
-    try:
-        params = {
+    ok, _, err = await _sheet_request(
+        {
             "action": "block_question",
             "sig": sig,
             "subject": subject,
             "question": question_text[:240],
             "reported_by": reported_by[:80],
         }
-        async with aiohttp.ClientSession() as session:
-            async with session.get(SHEET_URL, params=params, timeout=10) as _:
-                pass
-    except Exception as e:
-        logger.warning(f"Block Sheet Sync Error: {e}")
+    )
+    if not ok:
+        logger.warning(f"Block Sheet Sync Error: {err}")
+    return ok, err
 
 
 async def sync_add_vip_to_sheet(
@@ -396,7 +925,7 @@ async def sync_add_vip_to_sheet(
     name: str,
     days: int = VIP_DAYS,
     notes: str = "UPI Verified",
-) -> str:
+) -> Tuple[str, bool, str]:
     base_date = _today_ist()
     if is_vip_user(user_id) and not is_admin(user_id):
         cur_exp = VIP_CACHE.get(user_id, {}).get("expiry", "")
@@ -418,38 +947,29 @@ async def sync_add_vip_to_sheet(
         "notes": notes,
     }
 
-    if SHEET_URL.startswith("http"):
-        try:
-            params = {
-                "action": "add_vip",
-                "user_id": str(user_id),
-                "name": name,
-                "plan": plan_label,
-                "expiry": new_expiry,
-                "status": "ACTIVE",
-                "notes": notes,
-            }
-            async with aiohttp.ClientSession() as session:
-                async with session.get(SHEET_URL, params=params, timeout=10) as _:
-                    pass
-        except Exception as e:
-            logger.warning(f"VIP Sheet Add Error: {e}")
-
-    return new_expiry
+    ok, _, err = await _sheet_request(
+        {
+            "action": "add_vip",
+            "user_id": str(user_id),
+            "name": name,
+            "plan": plan_label,
+            "expiry": new_expiry,
+            "status": "ACTIVE",
+            "notes": notes,
+        }
+    )
+    if not ok:
+        logger.warning(f"VIP Sheet Add Error: {err}")
+    return new_expiry, ok, err
 
 
-async def sync_remove_vip_from_sheet(user_id: int):
+async def sync_remove_vip_from_sheet(user_id: int) -> Tuple[bool, str]:
     if user_id in VIP_CACHE:
         VIP_CACHE[user_id]["status"] = "REVOKED"
-
-    if SHEET_URL.startswith("http"):
-        try:
-            params = {"action": "remove_vip", "user_id": str(user_id)}
-            async with aiohttp.ClientSession() as session:
-                async with session.get(SHEET_URL, params=params, timeout=10) as _:
-                    pass
-        except Exception as e:
-            logger.warning(f"VIP Sheet Remove Error: {e}")
+    ok, _, err = await _sheet_request({"action": "remove_vip", "user_id": str(user_id)})
+    if not ok:
+        logger.warning(f"VIP Sheet Remove Error: {err}")
+    return ok, err
 
 
 async def sync_update_user(user_id: int, name: str, add_correct: int, add_total: int):
@@ -458,21 +978,18 @@ async def sync_update_user(user_id: int, name: str, add_correct: int, add_total:
     USER_CACHE[user_id]["correct"] += add_correct
     USER_CACHE[user_id]["total"] += add_total
 
-    if not SHEET_URL.startswith("http"):
-        return
-    try:
-        params = {
+    ok, _, err = await _sheet_request(
+        {
             "action": "update",
             "user_id": str(user_id),
             "name": name,
             "correct": str(add_correct),
             "total": str(add_total),
-        }
-        async with aiohttp.ClientSession() as session:
-            async with session.get(SHEET_URL, params=params, timeout=8) as _:
-                pass
-    except Exception as e:
-        logger.warning(f"Sheet Update Error: {e}")
+        },
+        timeout=10,
+    )
+    if not ok:
+        logger.warning(f"Leaderboard Sheet Update Error: {err}")
 
 
 def get_subjects_by_category(cat: str) -> List[str]:
@@ -516,11 +1033,9 @@ async def _silent_refill_subject(cat: str, subject: str, count: int = DEFAULT_BA
 
 
 async def background_preloader():
-    """Preloads Civil, Computer, and UP GS & UP Current Affairs silently for fast start & full exam coverage."""
     await asyncio.sleep(3)
     logger.info("Background preloader started...")
 
-    # Priority 1: Non-Tech exam buckets (Computer >= 16, UP GK >= 10, UP Current Affairs >= 10)
     priority_targets = [
         ("Non-Tech", COMPUTER_SUBJECT, PRELOAD_MIN_COMPUTER, 8),
         ("Non-Tech", "UP General Knowledge", PRELOAD_MIN_UPGS, 8),
@@ -540,7 +1055,6 @@ async def background_preloader():
             attempts += 1
             await asyncio.sleep(PRELOAD_SLEEP_SEC)
 
-    # Priority 2: All 17 Civil subjects (17 * 5+ = 85+ Civil questions)
     for sub in SUBJECTS_BY_CATEGORY.get("Civil", []):
         try:
             cur = sum(1 for q in QUESTIONS if q.get("category", "Civil") == "Civil" and q.get("subject") == sub)
@@ -562,7 +1076,7 @@ def _cleanup_file(path: Optional[str]):
             pass
 
 
-# -------------------- EXAM PAPER ASSEMBLER (EXACT SUBJECT QUOTAS) --------------------
+# -------------------- EXAM PAPER ASSEMBLER --------------------
 def _get_bucket_pools() -> Tuple[List[dict], List[dict], List[dict]]:
     civil_pool = [
         q for q in QUESTIONS
@@ -584,16 +1098,8 @@ async def assemble_exam_paper(
     comp_n: int,
     upgs_n: int,
 ) -> Tuple[List[dict], Dict[str, int]]:
-    """
-    Assembles a structured UPSSSC JE exam paper with exact counts:
-    - Civil Engineering
-    - Computer Knowledge
-    - UP GS & UP Current Affairs
-    Automatically tops up any short bucket before starting the test.
-    """
     civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
 
-    # Top up Computer if short
     tries = 0
     while len(comp_pool) < comp_n and tries < 3:
         need = min(10, max(6, comp_n - len(comp_pool) + 2))
@@ -601,7 +1107,6 @@ async def assemble_exam_paper(
         civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
         tries += 1
 
-    # Top up UP GS & UP Current Affairs if short
     up_cycle = ["UP General Knowledge", "UP Current Affairs", "General Studies"]
     tries = 0
     while len(upgs_pool) < upgs_n and tries < 4:
@@ -611,7 +1116,6 @@ async def assemble_exam_paper(
         civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
         tries += 1
 
-    # Top up Civil if short
     civil_subs = list(SUBJECTS_BY_CATEGORY.get("Civil", []))
     random.shuffle(civil_subs)
     tries = 0
@@ -627,29 +1131,138 @@ async def assemble_exam_paper(
     picked_upgs = random.sample(upgs_pool, min(upgs_n, len(upgs_pool)))
 
     paper = picked_civil + picked_comp + picked_upgs
-    counts = {
+    return paper, {
         "civil": len(picked_civil),
         "computer": len(picked_comp),
         "upgs": len(picked_upgs),
         "total": len(paper),
     }
-    return paper, counts
 
 
-# -------------------- COMMANDS --------------------
+# -------------------- SHARED UI HELPERS --------------------
+def _build_stream_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    cur = get_user_lang(user_id)
+    buttons = [
+        [InlineKeyboardButton("🏗️ Civil Engineering (17 Subjects)", callback_data="cat_Civil")],
+        [InlineKeyboardButton("💻 Computer & UP GS (Non-Tech)", callback_data="cat_Non-Tech")],
+        [
+            InlineKeyboardButton(f"{'✅ ' if cur == 'bi' else ''}🌐 Bilingual", callback_data="lang_bi"),
+            InlineKeyboardButton(f"{'✅ ' if cur == 'hi' else ''}🇮🇳 हिंदी", callback_data="lang_hi"),
+            InlineKeyboardButton(f"{'✅ ' if cur == 'en' else ''}🇬🇧 English", callback_data="lang_en"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+async def send_progress_report(message, user):
+    stats = USER_CACHE.get(user.id, {"correct": 0, "total": 0})
+    acc = (stats["correct"] / stats["total"] * 100) if stats["total"] > 0 else 0
+    motivation = (
+        "🔥 शानदार तैयारी! निरंतरता बनाए रखें।"
+        if acc >= 70
+        else "💪 रोज़ाना प्रैक्टिस करें, स्कोर ज़रूर बढ़ेगा!"
+    )
+    if is_vip_user(user.id):
+        plan_line = f"👑 प्लान: *VIP Active* (वैधता: `{get_vip_expiry_str(user.id)}`)"
+        kb = None
+    else:
+        used = get_daily_used(user.id)
+        rem = max(0, FREE_DAILY_LIMIT - used)
+        plan_line = f"🆓 आज का फ्री कोटा: *{rem}/{FREE_DAILY_LIMIT} प्रश्न शेष*"
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(f"👑 VIP Pass लें (₹{VIP_PRICE} / {_vip_duration_label(VIP_DAYS)})", callback_data="vip_open")]]
+        )
+
+    msg = (
+        f"📊 *आपकी प्रोग्रेस रिपोर्ट ({user.first_name})*\n\n"
+        f"📝 कुल हल किए गए प्रश्न: *{stats['total']}*\n"
+        f"✅ सही उत्तर: *{stats['correct']}*\n"
+        f"🎯 एक्यूरेसी: *{acc:.1f}%*\n"
+        f"{plan_line}\n\n"
+        f"_{motivation}_"
+    )
+    await message.reply_text(msg, reply_markup=kb, parse_mode="Markdown")
+
+
+async def send_random_mcq(message, user_id: int, chat_id: int, is_group: bool = False):
+    if not is_group:
+        allowed, _ = check_free_quota(user_id)
+        if not allowed:
+            await send_vip_offer(message, user_id=user_id, limit_reached=True)
+            return
+
+    seen_set = USER_SEEN.setdefault(user_id, set())
+    pool = [q for q in QUESTIONS if _q_sig(q) not in BLOCKED_SIGS]
+    unseen_pool = [q for q in pool if _q_sig(q) not in seen_set]
+
+    if not unseen_pool:
+        wait_msg = await message.reply_text("⏳ प्रश्न लोड हो रहा है...")
+        pick_sub = random.choice(SUBJECTS_BY_CATEGORY["Civil"])
+        await _silent_refill_subject("Civil", pick_sub, count=DEFAULT_BATCH_SIZE)
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        pool = [q for q in QUESTIONS if _q_sig(q) not in BLOCKED_SIGS]
+        unseen_pool = [q for q in pool if _q_sig(q) not in seen_set] or pool
+
+    if not unseen_pool:
+        await message.reply_text("⚠️ अभी नेटवर्क व्यस्त है, कृपया 5 सेकंड बाद पुनः प्रयास करें।")
+        return
+
+    q = random.choice(unseen_pool)
+    seen_set.add(_q_sig(q))
+    if not is_group and VIP_ENABLED and not is_vip_user(user_id):
+        increment_daily_usage(user_id, amount=1)
+
+    qid = _register_sent_question(q)
+    lang = "bi" if is_group else get_user_lang(user_id)
+    sub = q.get("subject", "Civil")
+    q_text, opts, exp = format_poll_content(q, lang=lang, prefix=f"[{sub}] ")
+
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⚡ अगला रैंडम सवाल (Next Random)", callback_data="rand_next")],
+            [InlineKeyboardButton("🚩 Report", callback_data=f"rep_{qid}")],
+        ]
+    )
+    sent_poll = await message.reply_poll(
+        question=q_text,
+        options=opts,
+        type=Poll.QUIZ,
+        correct_option_id=int(q["correct_id"]),
+        explanation=exp,
+        is_anonymous=False,
+        reply_markup=kb,
+    )
+    ACTIVE_POLLS[sent_poll.poll.id] = {
+        "correct_id": int(q["correct_id"]),
+        "chat_id": chat_id,
+        "is_live": False,
+        "is_group": is_group,
+        "user_id": user_id,
+        "subject": sub,
+    }
+
+
+# -------------------- USER & SLASH MENU COMMANDS --------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if user.id not in USER_CACHE:
         asyncio.create_task(sync_update_user(user.id, user.first_name, 0, 0))
 
     if update.effective_chat.type != "private":
-        if update.effective_chat.id not in ACTIVE_GROUPS:
+        cid = update.effective_chat.id
+        if not is_group_active(cid) and not is_admin(user.id):
             return
+        cfg = GROUP_CONFIGS.get(cid, {})
+        d_time = cfg.get("daily_time", DEFAULT_DAILY_TIME)
+        s_time = cfg.get("sunday_time", DEFAULT_SUNDAY_TIME)
         await update.message.reply_text(
             "👋 *The Professor Bot* सक्रिय है!\n"
-            "• रोज़ रात *9:00 PM* — *Daily MCQ (25Q)*: 12 Civil + 5 Computer + 8 UP GS/CA (+1)\n"
-            "• हर रविवार शाम *7:00 PM* — *Sunday Grand Mock (100Q)*: 65 Civil + 15 Computer + 20 UP GS/CA (+1 / -0.25)\n"
-            "• Subject-wise MCQ (Bilingual) और Rank Predictor के लिए प्राइवेट मैसेज (DM) करें।",
+            f"• रोज़ Daily MCQ (25Q): *{d_time} IST* (12 Civil + 5 Computer + 8 UP GS/CA)\n"
+            f"• रविवार Grand Mock (100Q): *{s_time} IST* (+1 / -0.25)\n"
+            "• Subject-wise MCQ (Bilingual) के लिए `/subject` चलाएं या DM करें।",
             parse_mode="Markdown",
         )
         return
@@ -667,26 +1280,187 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, reply_markup=MAIN_KEYBOARD, parse_mode="Markdown")
 
 
+async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+    is_group = chat.type != "private"
+
+    if is_group and not is_admin(user.id) and not is_group_subject_allowed(chat.id):
+        return
+
+    await send_random_mcq(update.message, user_id=user.id, chat_id=chat.id, is_group=is_group)
+
+
+async def cmd_subject(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+    is_group = chat.type != "private"
+
+    if is_group and not is_admin(user.id) and not is_group_subject_allowed(chat.id):
+        await update.message.reply_text(
+            "📚 Subject-wise MCQ के लिए मुझे प्राइवेट मैसेज (DM) करें, या ग्रुप एडमिन से `/groupsubject on` चालू करवाएं।",
+            parse_mode="Markdown",
+        )
+        return
+
+    await update.message.reply_text(
+        f"📂 *पहले अपनी स्ट्रीम / सेक्शन चुनें:*\n_(भाषा मोड: {LANG_LABELS[get_user_lang(user.id)]})_",
+        reply_markup=_build_stream_keyboard(user.id),
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_daily(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+
+    if chat.type != "private":
+        if not is_admin(user.id):
+            await update.message.reply_text("⛔ ग्रुप में लाइव टेस्ट केवल Admin शुरू कर सकते हैं।")
+            return
+        await _launch_admin_exam(update, context, DAILY_MCQ_SPEC)
+        return
+
+    if is_admin(user.id) and context.args:
+        await _launch_admin_exam(update, context, DAILY_MCQ_SPEC)
+        return
+
+    if LIVE_TESTS.get(chat.id, {}).get("active"):
+        await update.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है! रोकने के लिए `/stoptest` भेजें।", parse_mode="Markdown")
+        return
+
+    allowed, _ = check_free_quota(user.id)
+    if not allowed:
+        await send_vip_offer(update.message, user_id=user.id, limit_reached=True)
+        return
+
+    if VIP_ENABLED and not is_vip_user(user.id):
+        increment_daily_usage(user.id, amount=25)
+    asyncio.create_task(run_structured_exam(chat.id, context, spec=DAILY_MCQ_SPEC, lang=get_user_lang(user.id)))
+
+
+async def cmd_mock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+
+    if chat.type != "private":
+        if not is_admin(user.id):
+            await update.message.reply_text("⛔ ग्रुप में Grand Mock केवल Admin शुरू कर सकते हैं।")
+            return
+        await _launch_admin_exam(update, context, SUNDAY_MOCK_SPEC)
+        return
+
+    if is_admin(user.id) and context.args:
+        await _launch_admin_exam(update, context, SUNDAY_MOCK_SPEC)
+        return
+
+    if LIVE_TESTS.get(chat.id, {}).get("active"):
+        await update.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है! रोकने के लिए `/stoptest` भेजें।", parse_mode="Markdown")
+        return
+
+    mock_kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⚡ Daily Pattern MCQ (25Q | +1 / 0)", callback_data="dm_mock_daily")],
+            [InlineKeyboardButton("🔥 Sunday Grand Mock (100Q | +1 / -0.25)", callback_data="dm_mock_sunday")],
+        ]
+    )
+    await update.message.reply_text(
+        "📝 *Mock Test पैटर्न चुनें:*\n\n"
+        "• *Daily Pattern (25Q):* 12 Civil + 5 Computer + 8 UP GS/CA (+1 प्रति सही)\n"
+        "• *Grand Mock (100Q):* 65 Civil + 15 Computer + 20 UP GS/CA (+1 सही | -0.25 गलत)",
+        reply_markup=mock_kb,
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_score(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await send_progress_report(update.message, update.effective_user)
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = (
+        "ℹ️ *The Professor — मदद एवं कमांड लिस्ट*\n\n"
+        "📌 *छात्रों के लिए कमांड:*\n"
+        "• `/start` — मुख्य मेनू खोलें\n"
+        "• `/subject` — Subject-wise Bilingual MCQ\n"
+        "• `/quiz` — तुरंत Random MCQ\n"
+        "• `/daily` — Daily 25Q MCQ टेस्ट\n"
+        "• `/mock` — Full Mock Test (25Q / 100Q)\n"
+        "• `/score` — आपकी प्रोग्रेस और एक्यूरेसी\n"
+        "• `/vip` — VIP Pass (QR और UPI पेमेंट)\n"
+        "• `/stoptest` — चलता हुआ टेस्ट रोकें\n\n"
+        f"💬 सहायता: {SUPPORT_USERNAME}"
+    )
+    if is_admin(user.id) and update.effective_chat.type == "private":
+        msg += (
+            "\n\n🛠️ *ADMIN कंट्रोल कमांड (बिना कोड बदले):*\n"
+            "• `/sheettest` — Google Sheet सिंक की लाइव जांच\n"
+            "• `/syncsheet` — VIP + Groups + Blocked तुरंत सिंक करें\n"
+            "• `/groups` या `/schedules` — सभी ग्रुप और उनके टाइम देखें\n"
+            "• `/addgroup [-100xxx]` / `/removegroup [-100xxx]` — ग्रुप ON/OFF\n"
+            "• `/setdaily [-100xxx] 21:30` (या `off`) — अलग-अलग ग्रुप का Daily टाइम\n"
+            "• `/setsunday [-100xxx] 19:30` (या `off`) — अलग-अलग ग्रुप का Sunday टाइम\n"
+            "• `/groupsubject [-100xxx] on/off` — ग्रुप में छात्रों के लिए `/subject` ON/OFF\n"
+            "• `/daily -100xxx` / `/mock -100xxx` — किसी खास ग्रुप में तुरंत टेस्ट चलाएं\n"
+            "• `/addvip <uid> [365]` / `/removevip <uid>` / `/viplist`\n"
+            "• `/vipmode on/off` | `/stats` | `/broadcast <msg>`"
+        )
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+
 async def vip_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         return
     user = update.effective_user
     if is_vip_user(user.id):
         exp = get_vip_expiry_str(user.id)
+        kb = (
+            InlineKeyboardMarkup([[InlineKeyboardButton("👁️ VIP QR & Payment Card देखें", callback_data="vip_open")]])
+            if is_admin(user.id)
+            else None
+        )
         await update.message.reply_text(
             f"👑 *आपका VIP Pass सक्रिय है!*\n\n"
             f"• छात्र: *{user.first_name}*\n"
             f"• वैधता (Expiry): *{exp}*\n"
             f"• स्टेटस: *Unlimited Access Active* ✅",
+            reply_markup=kb,
             parse_mode="Markdown",
         )
         return
 
-    await update.message.reply_text(
-        _vip_offer_text(limit_reached=False),
-        reply_markup=_vip_offer_markup(),
-        parse_mode="Markdown",
-    )
+    await send_vip_offer(update.message, user_id=user.id, limit_reached=False)
+
+
+# -------------------- ADMIN DIAGNOSTICS, VIP & GROUP SCHEDULE COMMANDS --------------------
+async def admin_sheet_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    status = await update.message.reply_text("⏳ Google Sheet कनेक्शन चेक हो रहा है...")
+    ok, data, err = await _sheet_request({"action": "ping"})
+    if ok:
+        ver = data.get("version", "old")
+        tabs = ", ".join(data.get("tabs", []))
+        await status.edit_text(
+            f"✅ *Google Sheet कनेक्शन 100% सफल!*\n\n"
+            f"• स्क्रिप्ट वर्ज़न: *{ver}*\n"
+            f"• टैब्स: `{tabs}`\n"
+            f"• सर्वर टाइम: `{data.get('time_ist', '')}`",
+            parse_mode="Markdown",
+        )
+    else:
+        masked_url = (SHEET_URL[:45] + "...") if len(SHEET_URL) > 45 else SHEET_URL
+        await status.edit_text(
+            f"❌ *Google Sheet सिंक फेल हो रहा है!*\n\n"
+            f"• कारण: `{err}`\n"
+            f"• मौजूदा URL: `{masked_url}`\n\n"
+            "🔧 *ठीक करने का तरीका:*\n"
+            "1. Apps Script में नया `Code.gs` सेव करें।\n"
+            "2. *Deploy → New deployment → Web app → Who has access: Anyone* चुनें।\n"
+            "3. `/exec` वाला URL Render → Environment → `SHEET_WEBAPP_URL` में सेव करें।",
+            parse_mode="Markdown",
+        )
 
 
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -695,17 +1469,18 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
     loaded_subs = len(set(q.get("subject", "") for q in QUESTIONS if q.get("subject")))
     active_vips = sum(1 for uid in VIP_CACHE if is_vip_user(uid))
+    active_grps = get_active_group_ids()
     await update.message.reply_text(
         f"📊 *Admin Dashboard*\n\n"
         f"👥 कुल रजिस्टर्ड छात्र: *{len(USER_CACHE)}*\n"
         f"👑 सक्रिय VIP छात्र: *{active_vips}* (₹{VIP_PRICE}/{VIP_DAYS}D)\n"
         f"🔒 VIP लॉक मोड: *{'ON' if VIP_ENABLED else 'OFF'}* (फ्री: {FREE_DAILY_LIMIT}/दिन)\n"
-        f"📢 सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
+        f"📢 सक्रिय ग्रुप: *{len(active_grps)}*\n"
         f"📚 प्री-लोडेड विषय: *{loaded_subs}*\n"
         f"🏗️ Civil स्टॉक: *{len(civil_pool):,}*\n"
         f"💻 Computer स्टॉक: *{len(comp_pool):,}*\n"
         f"🗺️ UP GS & CA स्टॉक: *{len(upgs_pool):,}*\n"
-        f"🚫 ब्लॉक किए गए सवाल: *{len(BLOCKED_SIGS)}*",
+        f"🚫 ब्लॉक सवाल: *{len(BLOCKED_SIGS)}*",
         parse_mode="Markdown",
     )
 
@@ -714,7 +1489,6 @@ async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global QUESTIONS
     if not is_admin(update.effective_user.id):
         return
-
     save_bank([], QUESTIONS_FILE, overwrite=True)
     QUESTIONS = []
     USER_SEEN.clear()
@@ -722,7 +1496,6 @@ async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("✅ पुराना स्टॉक साफ़ हो गया। बैकग्राउंड में सभी विषयों के नए बाइलिंगुअल प्रश्न लोड शुरू हो गए हैं।")
 
 
-# -------------------- ADMIN VIP MANAGEMENT COMMANDS --------------------
 async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
@@ -741,7 +1514,7 @@ async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     target_name = USER_CACHE.get(target_uid, {}).get("name", f"User_{target_uid}")
-    expiry = await sync_add_vip_to_sheet(target_uid, target_name, days=days, notes="Admin Manual")
+    expiry, synced, sync_err = await sync_add_vip_to_sheet(target_uid, target_name, days=days, notes="Admin Manual")
 
     try:
         await context.bot.send_message(
@@ -758,10 +1531,12 @@ async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
+    sheet_note = "✅ `VIP_Users` शीट में सिंक हो गया!" if synced else f"⚠️ बॉट मेमोरी में VIP चालू है, लेकिन शीट सिंक फेल हुआ: `{sync_err}` (`/sheettest` चलाएं)"
     await update.message.reply_text(
-        f"✅ VIP एक्टिवेट और `VIP_Users` शीट में सिंक हो गया!\n"
+        f"✅ VIP एक्टिवेट हो गया!\n"
         f"• User ID: `{target_uid}` ({target_name})\n"
-        f"• वैधता: *{expiry}* ({_vip_duration_label(days)})",
+        f"• वैधता: *{expiry}* ({_vip_duration_label(days)})\n"
+        f"• शीट स्टेटस: {sheet_note}",
         parse_mode="Markdown",
     )
 
@@ -778,9 +1553,10 @@ async def admin_remove_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ सही User ID लिखें।", parse_mode="Markdown")
         return
 
-    await sync_remove_vip_from_sheet(target_uid)
+    synced, err = await sync_remove_vip_from_sheet(target_uid)
+    note = "`VIP_Users` शीट में अपडेट हो गया।" if synced else f"शीट सिंक एरर: `{err}`"
     await update.message.reply_text(
-        f"⛔ User `{target_uid}` का VIP स्टेटस *REVOKED* कर दिया गया और `VIP_Users` शीट में अपडेट हो गया।",
+        f"⛔ User `{target_uid}` का VIP स्टेटस *REVOKED* कर दिया गया। ({note})",
         parse_mode="Markdown",
     )
 
@@ -799,15 +1575,29 @@ async def admin_vip_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
-async def admin_sync_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def admin_sync_all_sheets(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    active_cnt = await sync_load_vips()
-    blk_cnt = await sync_load_blocked()
-    await update.message.reply_text(
-        f"🔄 Google Sheet सिंक पूरा हुआ।\n👑 सक्रिय VIP: *{active_cnt}* | 🚫 ब्लॉक सवाल: *{blk_cnt}*",
-        parse_mode="Markdown",
-    )
+    ok_v, active_vips, err_v = await sync_load_vips()
+    ok_b, blk_cnt, err_b = await sync_load_blocked()
+    ok_g, active_grps, err_g = await sync_load_groups()
+    if ok_v and ok_b and ok_g:
+        await update.message.reply_text(
+            f"🔄 *Google Sheet पूरा सिंक सफल!*\n"
+            f"• 👑 सक्रिय VIP: *{active_vips}*\n"
+            f"• 📢 सक्रिय ग्रुप/शेड्यूल: *{active_grps}*\n"
+            f"• 🚫 ब्लॉक सवाल: *{blk_cnt}*",
+            parse_mode="Markdown",
+        )
+    else:
+        await update.message.reply_text(
+            f"⚠️ *सिंक में समस्या आई:*\n"
+            f"• VIP: `{'OK' if ok_v else err_v}`\n"
+            f"• Groups: `{'OK' if ok_g else err_g}`\n"
+            f"• Blocked: `{'OK' if ok_b else err_b}`\n\n"
+            "विस्तार से जांचने के लिए `/sheettest` चलाएं।",
+            parse_mode="Markdown",
+        )
 
 
 async def admin_vip_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -828,35 +1618,67 @@ async def admin_vip_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-# -------------------- MULTI-GROUP & TEST ADMIN CONTROLS --------------------
+# -------------------- PER-GROUP DYNAMIC SCHEDULER & ACCESS COMMANDS --------------------
+async def _resolve_target_group_and_value(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Tuple[Optional[int], Optional[str], str]:
+    if update.effective_chat.type != "private":
+        gid = update.effective_chat.id
+        title = update.effective_chat.title or ""
+        val = context.args[0].strip() if context.args else None
+        return gid, val, title
+
+    if len(context.args) >= 2:
+        try:
+            gid = int(context.args[0].strip())
+            val = context.args[1].strip()
+            title = ""
+            try:
+                chat = await context.bot.get_chat(gid)
+                title = chat.title or ""
+            except Exception:
+                pass
+            return gid, val, title
+        except ValueError:
+            return None, None, ""
+    return None, None, ""
+
+
 async def admin_add_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
 
-    target_id = None
+    target_id, title = None, ""
     if context.args:
         try:
             target_id = int(context.args[0].strip())
+            try:
+                chat = await context.bot.get_chat(target_id)
+                title = chat.title or ""
+            except Exception:
+                pass
         except ValueError:
             await update.message.reply_text("❌ सही Group Chat ID लिखें। उदाहरण: `/addgroup -1001234567890`", parse_mode="Markdown")
             return
     elif update.effective_chat.type != "private":
         target_id = update.effective_chat.id
+        title = update.effective_chat.title or ""
 
     if not target_id:
         await update.message.reply_text("उपयोग: ग्रुप में `/addgroup` लिखें या DM में `/addgroup -100xxxxxxxxxx` भेजें।", parse_mode="Markdown")
         return
 
-    ACTIVE_GROUPS.add(target_id)
-    GROUP_REMOVED_RUNTIME.discard(target_id)
-    if target_id not in ENV_GROUP_IDS:
-        GROUP_ADDED_RUNTIME.add(target_id)
-    _save_group_overrides(GROUP_ADDED_RUNTIME, GROUP_REMOVED_RUNTIME)
+    cfg = _ensure_group_config(target_id, default_active=True, name=title)
+    cfg["active"] = True
+    if title:
+        cfg["name"] = title
+    synced, err = await sync_save_group_to_sheet(target_id)
+    sheet_txt = "✅ `Group_Schedules` शीट में स्थायी सेव हो गया।" if synced else f"⚠️ शीट सिंक एरर: `{err}`"
 
     await update.message.reply_text(
-        f"✅ ग्रुप `{target_id}` अब *सक्रिय (ON)* है।\n"
-        f"📢 कुल सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
-        "_(स्थायी सेव के लिए Render के `GROUP_CHAT_ID` में भी कॉमा लगाकर जोड़ दें)_",
+        f"✅ ग्रुप `{target_id}` ({cfg.get('name') or 'Group'}) अब *सक्रिय (ON)* है!\n"
+        f"• ⏰ Daily 25Q टाइम: *{cfg['daily_time']} IST*\n"
+        f"• 🔥 Sunday 100Q टाइम: *{cfg['sunday_time']} IST*\n"
+        f"• 📚 छात्रों के लिए `/subject`: *{'ON' if cfg['allow_subject'] else 'OFF'}*\n"
+        f"• {sheet_txt}",
         parse_mode="Markdown",
     )
 
@@ -879,16 +1701,97 @@ async def admin_remove_group(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("उपयोग: ग्रुप में `/removegroup` लिखें या DM में `/removegroup -100xxxxxxxxxx` भेजें।", parse_mode="Markdown")
         return
 
-    ACTIVE_GROUPS.discard(target_id)
-    GROUP_ADDED_RUNTIME.discard(target_id)
-    if target_id in ENV_GROUP_IDS:
-        GROUP_REMOVED_RUNTIME.add(target_id)
-    _save_group_overrides(GROUP_ADDED_RUNTIME, GROUP_REMOVED_RUNTIME)
+    cfg = _ensure_group_config(target_id, default_active=False)
+    cfg["active"] = False
+    synced, err = await sync_save_group_to_sheet(target_id)
+    sheet_txt = "✅ शीट में अपडेट हो गया।" if synced else f"⚠️ शीट सिंक एरर: `{err}`"
 
     await update.message.reply_text(
         f"⛔ ग्रुप `{target_id}` अब *बंद (OFF)* कर दिया गया है।\n"
-        f"📢 शेष सक्रिय ग्रुप: *{len(ACTIVE_GROUPS)}*\n"
-        "_(स्थायी रूप से हटाने के लिए Render के `GROUP_CHAT_ID` से भी यह ID हटा दें)_",
+        f"📢 शेष सक्रिय ग्रुप: *{len(get_active_group_ids())}*\n{sheet_txt}",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_set_daily_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    gid, raw_val, title = await _resolve_target_group_and_value(update, context)
+    norm = normalize_time_str(raw_val) if raw_val else None
+    if not gid or not norm:
+        await update.message.reply_text(
+            "⏰ *अलग-अलग ग्रुप का Daily 25Q टाइम सेट करें:*\n"
+            "• ग्रुप के अंदर: `/setdaily 21:30` (या बंद करने को `/setdaily off`)\n"
+            "• DM से किसी ग्रुप का: `/setdaily -1001234567890 21:30`\n"
+            "_(समय 24-घंटे IST फॉर्मेट में लिखें, जैसे 20:30, 21:00, 21:30, 22:00)_",
+            parse_mode="Markdown",
+        )
+        return
+
+    cfg = _ensure_group_config(gid, default_active=True, name=title)
+    cfg["active"] = True
+    cfg["daily_time"] = norm
+    if title:
+        cfg["name"] = title
+    synced, err = await sync_save_group_to_sheet(gid)
+    sheet_txt = "✅ `Group_Schedules` शीट में स्थायी सेव।" if synced else f"⚠️ शीट सिंक एरर: `{err}`"
+    await update.message.reply_text(
+        f"⏰ ग्रुप `{gid}` का *Daily 25Q MCQ टाइम* अब *{norm} IST* सेट हो गया!\n{sheet_txt}",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_set_sunday_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    gid, raw_val, title = await _resolve_target_group_and_value(update, context)
+    norm = normalize_time_str(raw_val) if raw_val else None
+    if not gid or not norm:
+        await update.message.reply_text(
+            "🔥 *अलग-अलग ग्रुप का Sunday 100Q Mock टाइम सेट करें:*\n"
+            "• ग्रुप के अंदर: `/setsunday 19:30` (या बंद करने को `/setsunday off`)\n"
+            "• DM से किसी ग्रुप का: `/setsunday -1001234567890 19:30`",
+            parse_mode="Markdown",
+        )
+        return
+
+    cfg = _ensure_group_config(gid, default_active=True, name=title)
+    cfg["active"] = True
+    cfg["sunday_time"] = norm
+    if title:
+        cfg["name"] = title
+    synced, err = await sync_save_group_to_sheet(gid)
+    sheet_txt = "✅ `Group_Schedules` शीट में स्थायी सेव।" if synced else f"⚠️ शीट सिंक एरर: `{err}`"
+    await update.message.reply_text(
+        f"🔥 ग्रुप `{gid}` का *Sunday 100Q Grand Mock टाइम* अब *{norm} IST* सेट हो गया!\n{sheet_txt}",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_group_subject_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    gid, raw_val, title = await _resolve_target_group_and_value(update, context)
+    val = (raw_val or "").strip().lower()
+    if not gid or val not in ("on", "off", "yes", "no", "true", "false"):
+        await update.message.reply_text(
+            "📚 *ग्रुप में छात्रों के लिए `/subject` और `/quiz` चालू/बंद करें:*\n"
+            "• ग्रुप के अंदर: `/groupsubject on` या `/groupsubject off`\n"
+            "• DM से: `/groupsubject -1001234567890 on`\n"
+            "_(नोट: आप Admin के रूप में किसी भी ग्रुप में कभी भी `/subject` चला सकते हैं।)_",
+            parse_mode="Markdown",
+        )
+        return
+
+    enabled = val in ("on", "yes", "true")
+    cfg = _ensure_group_config(gid, default_active=True, name=title)
+    cfg["allow_subject"] = enabled
+    if title:
+        cfg["name"] = title
+    synced, err = await sync_save_group_to_sheet(gid)
+    sheet_txt = "✅ शीट में सेव।" if synced else f"⚠️ शीट सिंक एरर: `{err}`"
+    await update.message.reply_text(
+        f"📚 ग्रुप `{gid}` में छात्रों के लिए `/subject` व `/quiz` अब *{'ON (चालू)' if enabled else 'OFF (केवल Admin)'}* है।\n{sheet_txt}",
         parse_mode="Markdown",
     )
 
@@ -897,23 +1800,30 @@ async def admin_list_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
 
-    if not ACTIVE_GROUPS:
-        await update.message.reply_text("📢 अभी कोई भी ग्रुप सक्रिय नहीं है। `/addgroup -100xxxx` से जोड़ें।", parse_mode="Markdown")
+    if not GROUP_CONFIGS:
+        await update.message.reply_text("📢 अभी कोई भी ग्रुप रजिस्टर्ड नहीं है। ग्रुप में `/addgroup` चलाएं।", parse_mode="Markdown")
         return
 
-    lines = ["📢 *सक्रिय ग्रुप लिस्ट (Active Groups):*\n"]
-    for idx, gid in enumerate(sorted(ACTIVE_GROUPS), 1):
-        title = ""
-        try:
-            chat = await context.bot.get_chat(gid)
-            if chat and chat.title:
-                title = f" — {chat.title}"
-        except Exception:
-            pass
-        lines.append(f"{idx}. `{gid}`{title}")
+    lines = ["📢 *ग्रुप कंट्रोल व टाइम शेड्यूल (IST):*\n"]
+    for idx, gid in enumerate(sorted(GROUP_CONFIGS.keys()), 1):
+        cfg = GROUP_CONFIGS[gid]
+        title = cfg.get("name", "")
+        if not title:
+            try:
+                chat = await context.bot.get_chat(gid)
+                if chat and chat.title:
+                    title = chat.title
+                    cfg["name"] = title
+            except Exception:
+                pass
+        st = "🟢 ON" if cfg.get("active") else "🔴 OFF"
+        sub_st = "ON" if cfg.get("allow_subject") else "Admin-Only"
+        lines.append(
+            f"{idx}. `{gid}` {f'— *{title}*' if title else ''}\n"
+            f"   {st} | Daily: `{cfg.get('daily_time', DEFAULT_DAILY_TIME)}` | Sunday: `{cfg.get('sunday_time', DEFAULT_SUNDAY_TIME)}` | Subject: `{sub_st}`"
+        )
 
-    lines.append("\n💡 *Render के लिए कॉमा-सेपरेटेड वैल्यू:*")
-    lines.append(f"`{','.join(str(g) for g in sorted(ACTIVE_GROUPS))}`")
+    lines.append("\n💡 _टाइम बदलने के लिए: `/setdaily <group_id> 21:30` या `/setsunday <group_id> 19:30`_")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -936,16 +1846,14 @@ async def _launch_admin_exam(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     if update.effective_chat.type != "private":
         cid = update.effective_chat.id
-        if cid not in ACTIVE_GROUPS:
-            await update.message.reply_text("⚠️ यह ग्रुप अभी बंद है। पहले `/addgroup` चलाकर इसे चालू करें।", parse_mode="Markdown")
-            return
         if LIVE_TESTS.get(cid, {}).get("active"):
             await update.message.reply_text("⚠️ इस ग्रुप में पहले से एक टेस्ट चल रहा है!")
             return
         asyncio.create_task(run_structured_exam(cid, context, spec=spec, lang="bi"))
         return
 
-    if not ACTIVE_GROUPS:
+    active_grps = get_active_group_ids()
+    if not active_grps:
         cid = update.effective_chat.id
         if LIVE_TESTS.get(cid, {}).get("active"):
             await update.message.reply_text("⚠️ पहले से एक टेस्ट चल रहा है!")
@@ -954,7 +1862,7 @@ async def _launch_admin_exam(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return
 
     started = 0
-    for gid in list(ACTIVE_GROUPS):
+    for gid in sorted(active_grps):
         if not LIVE_TESTS.get(gid, {}).get("active"):
             asyncio.create_task(run_structured_exam(gid, context, spec=spec, lang="bi"))
             started += 1
@@ -962,17 +1870,14 @@ async def _launch_admin_exam(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
 
 async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manually triggers Daily 25Q MCQ Test (12 Civil + 5 Computer + 8 UP GS/CA, +1 / 0)."""
     await _launch_admin_exam(update, context, DAILY_MCQ_SPEC)
 
 
 async def admin_sundaytest(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manually triggers Sunday 100Q Grand Mock Test (65 Civil + 15 Computer + 20 UP GS/CA, +1 / -0.25)."""
     await _launch_admin_exam(update, context, SUNDAY_MOCK_SPEC)
 
 
 async def stop_test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Stops an active Live/Mock test in DM (for user) or in a group (for Admin)."""
     chat_id = update.effective_chat.id
     if update.effective_chat.type != "private" and not is_admin(update.effective_user.id):
         return
@@ -1041,14 +1946,8 @@ async def handle_payment_screenshot(update: Update, context: ContextTypes.DEFAUL
     approval_kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
-                    f"✅ Approve VIP ({VIP_DAYS}D)",
-                    callback_data=f"vip_approve_{user.id}",
-                ),
-                InlineKeyboardButton(
-                    "❌ Reject",
-                    callback_data=f"vip_reject_{user.id}",
-                ),
+                InlineKeyboardButton(f"✅ Approve VIP ({VIP_DAYS}D)", callback_data=f"vip_approve_{user.id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"vip_reject_{user.id}"),
             ]
         ]
     )
@@ -1132,29 +2031,23 @@ async def handle_admin_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # -------------------- MENU HANDLERS --------------------
-def _build_stream_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    cur = get_user_lang(user_id)
-    buttons = [
-        [InlineKeyboardButton("🏗️ Civil Engineering (17 Subjects)", callback_data="cat_Civil")],
-        [InlineKeyboardButton("💻 Computer & UP GS (Non-Tech)", callback_data="cat_Non-Tech")],
-        [
-            InlineKeyboardButton(f"{'✅ ' if cur == 'bi' else ''}🌐 Bilingual", callback_data="lang_bi"),
-            InlineKeyboardButton(f"{'✅ ' if cur == 'hi' else ''}🇮🇳 हिंदी", callback_data="lang_hi"),
-            InlineKeyboardButton(f"{'✅ ' if cur == 'en' else ''}🇬🇧 English", callback_data="lang_en"),
-        ],
-    ]
-    return InlineKeyboardMarkup(buttons)
-
-
 async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
-        return
-    if update.effective_chat.type != "private":
         return
 
     text = update.message.text.strip()
     user = update.effective_user
-    chat_id = update.effective_chat.id
+    chat = update.effective_chat
+    is_group = chat.type != "private"
+
+    if is_group:
+        if text == "📚 Subject Wise MCQ" and (is_admin(user.id) or is_group_subject_allowed(chat.id)):
+            await update.message.reply_text(
+                f"📂 *पहले अपनी स्ट्रीम / सेक्शन चुनें:*\n_(भाषा मोड: {LANG_LABELS[get_user_lang(user.id)]})_",
+                reply_markup=_build_stream_keyboard(user.id),
+                parse_mode="Markdown",
+            )
+        return
 
     if context.user_data.get("awaiting_rank_input"):
         context.user_data["awaiting_rank_input"] = False
@@ -1169,23 +2062,7 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif text == "📝 Live / Mock Test":
-        if LIVE_TESTS.get(chat_id, {}).get("active"):
-            await update.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है! रोकने के लिए `/stoptest` भेजें।", parse_mode="Markdown")
-            return
-        mock_kb = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("⚡ Daily Pattern MCQ (25Q | +1 / 0)", callback_data="dm_mock_daily")],
-                [InlineKeyboardButton("🔥 Sunday Grand Mock (100Q | +1 / -0.25)", callback_data="dm_mock_sunday")],
-            ]
-        )
-        await update.message.reply_text(
-            "📝 *Mock Test पैटर्न चुनें:*\n\n"
-            "• *Daily Pattern (25Q):* 12 Civil + 5 Computer + 8 UP GS/CA (+1 प्रति सही)\n"
-            "• *Grand Mock (100Q):* 65 Civil + 15 Computer + 20 UP GS/CA (+1 सही | -0.25 गलत)\n\n"
-            "⏰ _ग्रुप शेड्यूल: रोज़ रात 9:00 PM (25Q) एवं हर रविवार शाम 7:00 PM (100Q)_",
-            reply_markup=mock_kb,
-            parse_mode="Markdown",
-        )
+        await cmd_mock(update, context)
 
     elif text == "🏆 Leaderboard":
         if not USER_CACHE:
@@ -1201,33 +2078,7 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
     elif text == "📊 My Progress":
-        stats = USER_CACHE.get(user.id, {"correct": 0, "total": 0})
-        acc = (stats["correct"] / stats["total"] * 100) if stats["total"] > 0 else 0
-        motivation = (
-            "🔥 शानदार तैयारी! निरंतरता बनाए रखें।"
-            if acc >= 70
-            else "💪 रोज़ाना प्रैक्टिस करें, स्कोर ज़रूर बढ़ेगा!"
-        )
-        if is_vip_user(user.id):
-            plan_line = f"👑 प्लान: *VIP Active* (वैधता: `{get_vip_expiry_str(user.id)}`)"
-            kb = None
-        else:
-            used = get_daily_used(user.id)
-            rem = max(0, FREE_DAILY_LIMIT - used)
-            plan_line = f"🆓 आज का फ्री कोटा: *{rem}/{FREE_DAILY_LIMIT} प्रश्न शेष*"
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton(f"👑 VIP Pass लें (₹{VIP_PRICE} / {_vip_duration_label(VIP_DAYS)})", callback_data="vip_open")]]
-            )
-
-        msg = (
-            f"📊 *आपकी प्रोग्रेस रिपोर्ट ({user.first_name})*\n\n"
-            f"📝 कुल हल किए गए प्रश्न: *{stats['total']}*\n"
-            f"✅ सही उत्तर: *{stats['correct']}*\n"
-            f"🎯 एक्यूरेसी: *{acc:.1f}%*\n"
-            f"{plan_line}\n\n"
-            f"_{motivation}_"
-        )
-        await update.message.reply_text(msg, reply_markup=kb, parse_mode="Markdown")
+        await send_progress_report(update.message, user)
 
     elif text == "🎯 JE-4612 Rank Predictor":
         context.user_data["awaiting_rank_input"] = True
@@ -1251,8 +2102,8 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🎯 *मिशन:* आगामी UPSSSC JE Civil भर्ती के लिए स्तरीय और नियमित अभ्यास।\n"
             "📚 *शेड्यूल व फीचर्स:*\n"
             "• संपूर्ण UPSSSC JE Civil + Computer + UP GS (Bilingual) Quiz Polls\n"
-            "• रोज़ रात *9:00 PM* — Daily MCQ (25Q: 12 Civil + 5 Computer + 8 UP GS/CA)\n"
-            "• हर रविवार शाम *7:00 PM* — Grand Mock (100Q: 65 Civil + 15 Computer + 20 UP GS/CA, +1/-0.25)\n"
+            "• Daily MCQ (25Q: 12 Civil + 5 Computer + 8 UP GS/CA, +1)\n"
+            "• Sunday Grand Mock (100Q: 65 Civil + 15 Computer + 20 UP GS/CA, +1/-0.25)\n"
             "• UPSSSC JE 4612 Rank & Department Predictor\n"
             f"• 👑 VIP Pass: *₹{VIP_PRICE}* में *{_vip_duration_label(VIP_DAYS)}* Unlimited एक्सेस\n\n"
             f"👨‍💻 *Powered by JE LOBBY* ({SUPPORT_USERNAME})"
@@ -1260,15 +2111,17 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
 
 
-# -------------------- CALLBACKS (VIP, REPORT, TERMINATE, MOCKS, SUBJECTS) --------------------
+# -------------------- CALLBACKS --------------------
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global QUESTIONS
     query = update.callback_query
     data = query.data
     user = query.from_user
     user_id = user.id
+    chat_id = query.message.chat_id
+    is_group = query.message.chat.type != "private"
 
-    # ---- Report Question Button (Student -> Admin Alert) ----
+    # ---- Report Question ----
     if data.startswith("rep_"):
         qid = data.replace("rep_", "")
         q = SENT_QUESTION_MAP.get(qid)
@@ -1317,7 +2170,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 logger.warning(f"Failed sending report to admin: {e}")
         return
 
-    # ---- Admin Report Action: Delete & Block vs Ignore ----
+    # ---- Admin Report Action ----
     if data.startswith("blk_yes_"):
         await query.answer()
         if not is_admin(user_id):
@@ -1328,17 +2181,18 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.edit_text("⚠️ यह सवाल पहले ही हटाया जा चुका है।")
             return
         sig = _q_sig(q)
-        await sync_block_question_to_sheet(
+        synced, err = await sync_block_question_to_sheet(
             sig=sig,
             subject=str(q.get("subject", "")),
             question_text=str(q.get("question_en") or q.get("question", "")),
             reported_by="Student Report -> Admin Deleted",
         )
+        sheet_msg = "`Blocked_Questions` शीट में सिंक हो गया।" if synced else f"⚠️ शीट सिंक एरर: `{err}`"
         try:
             await query.message.edit_text(
                 f"🗑️ *सवाल डिलीट और ब्लॉक कर दिया गया!*\n\n"
                 f"• विषय: *{q.get('subject', '')}*\n"
-                f"• `Blocked_Questions` शीट में सिंक हो गया (अब यह दोबारा नहीं आएगा)।",
+                f"• {sheet_msg}",
                 parse_mode="Markdown",
             )
         except Exception:
@@ -1357,11 +2211,21 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
 
+    # ---- Next Random MCQ ----
+    if data == "rand_next":
+        if is_group and not is_admin(user_id) and not is_group_subject_allowed(chat_id):
+            return
+        await send_random_mcq(query.message, user_id=user_id, chat_id=chat_id, is_group=is_group)
+        return
+
     # ---- Terminate Subject Test Button ----
     if data.startswith("end_sub_"):
+        if is_group and not is_admin(user_id) and not is_group_subject_allowed(chat_id):
+            return
         payload = data.replace("end_sub_", "")
         _, subject = payload.split("|", 1) if "|" in payload else ("Civil", payload)
-        sess = SUBJECT_SESSIONS.pop(user_id, None)
+        sess_key = (chat_id, 0 if is_group else user_id)
+        sess = SUBJECT_SESSIONS.pop(sess_key, None)
         try:
             await query.message.edit_reply_markup(reply_markup=None)
         except Exception:
@@ -1388,36 +2252,33 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🎯 एक्यूरेसी: *{acc:.1f}%*\n"
             f"📊 नेट स्कोर (+1 / -0.25): *{net_score:.2f}*\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "💡 _नया विषय शुरू करने के लिए नीचे '📚 Subject Wise MCQ' दबाएं।_"
+            "💡 _नया विषय शुरू करने के लिए `/subject` चलाएं।_"
         )
         await query.message.reply_text(report_msg, parse_mode="Markdown")
         return
 
     # ---- DM Mock Test Selection ----
     if data in ("dm_mock_daily", "dm_mock_sunday"):
-        chat_id = query.message.chat_id
         if LIVE_TESTS.get(chat_id, {}).get("active"):
             await query.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है! रोकने के लिए `/stoptest` भेजें।", parse_mode="Markdown")
             return
 
         is_grand = data == "dm_mock_sunday"
         if is_grand and VIP_ENABLED and not is_vip_user(user_id):
-            await query.message.reply_text(
-                "🔒 *100 प्रश्नों का Full Grand Mock Test (DM में)* केवल *VIP Pass* छात्रों के लिए है।\n"
-                "_(रविवार शाम 7:00 PM को ग्रुप में होने वाला लाइव Grand Mock सभी के लिए फ्री है!)_\n\n"
-                + _vip_offer_text(limit_reached=False),
-                reply_markup=_vip_offer_markup(),
-                parse_mode="Markdown",
+            await send_vip_offer(
+                query.message,
+                user_id=user_id,
+                limit_reached=False,
+                extra_note=(
+                    "🔒 <b>100 प्रश्नों का Full Grand Mock Test (DM में)</b> केवल <b>VIP Pass</b> छात्रों के लिए है।\n"
+                    "<i>(रविवार शाम को ग्रुप में होने वाला लाइव Grand Mock सभी के लिए फ्री है!)</i>"
+                ),
             )
             return
 
         allowed, _ = check_free_quota(user_id)
         if not allowed:
-            await query.message.reply_text(
-                _vip_offer_text(limit_reached=True),
-                reply_markup=_vip_offer_markup(),
-                parse_mode="Markdown",
-            )
+            await send_vip_offer(query.message, user_id=user_id, limit_reached=True)
             return
 
         spec = SUNDAY_MOCK_SPEC if is_grand else DAILY_MCQ_SPEC
@@ -1428,11 +2289,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ---- VIP Callbacks ----
     if data == "vip_open":
-        await query.message.reply_text(
-            _vip_offer_text(limit_reached=False),
-            reply_markup=_vip_offer_markup(),
-            parse_mode="Markdown",
-        )
+        await send_vip_offer(query.message, user_id=user_id, limit_reached=False)
         return
 
     if data == "vip_howto":
@@ -1450,7 +2307,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         target_uid = int(data.replace("vip_approve_", ""))
         target_name = USER_CACHE.get(target_uid, {}).get("name", f"User_{target_uid}")
-        expiry = await sync_add_vip_to_sheet(target_uid, target_name, days=VIP_DAYS, notes="UPI Screenshot Approved")
+        expiry, synced, sync_err = await sync_add_vip_to_sheet(
+            target_uid, target_name, days=VIP_DAYS, notes="UPI Screenshot Approved"
+        )
 
         try:
             await context.bot.send_message(
@@ -1467,17 +2326,22 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
+        sync_header = (
+            "✅ *VIP APPROVED & SYNCED TO GOOGLE SHEET*"
+            if synced
+            else f"⚠️ *VIP APPROVED (SHEET SYNC FAILED)*\n❌ `{sync_err}`\n_(कृपया `/sheettest` चलाकर शीट ठीक करें)_"
+        )
         try:
             await query.message.edit_caption(
                 caption=(
-                    f"✅ *VIP APPROVED & SYNCED TO GOOGLE SHEET*\n"
+                    f"{sync_header}\n"
                     f"👤 {target_name} (`{target_uid}`)\n"
                     f"⏳ Valid Till: *{expiry}* ({_vip_duration_label(VIP_DAYS)})"
                 ),
                 parse_mode="Markdown",
             )
         except Exception:
-            await query.message.reply_text(f"✅ VIP Approved for `{target_uid}` till `{expiry}`.", parse_mode="Markdown")
+            await query.message.reply_text(f"{sync_header}\nUser: `{target_uid}` | Till: `{expiry}`", parse_mode="Markdown")
         return
 
     if data.startswith("vip_reject_"):
@@ -1507,6 +2371,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ---- Language Switch ----
     if data.startswith("lang_"):
+        if is_group and not is_admin(user_id) and not is_group_subject_allowed(chat_id):
+            return
         chosen = data.replace("lang_", "")
         if chosen in LANG_LABELS:
             USER_LANG[user_id] = chosen
@@ -1522,6 +2388,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ---- Stream / Subject Selection ----
     if data.startswith("cat_"):
+        if is_group and not is_admin(user_id) and not is_group_subject_allowed(chat_id):
+            return
         cat = data.replace("cat_", "")
         subjects = get_subjects_by_category(cat)
 
@@ -1542,22 +2410,22 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data.startswith("sub_"):
-        allowed, _ = check_free_quota(user_id)
-        if not allowed:
-            await query.message.reply_text(
-                _vip_offer_text(limit_reached=True),
-                reply_markup=_vip_offer_markup(),
-                parse_mode="Markdown",
-            )
+        if is_group and not is_admin(user_id) and not is_group_subject_allowed(chat_id):
             return
+
+        if not is_group:
+            allowed, _ = check_free_quota(user_id)
+            if not allowed:
+                await send_vip_offer(query.message, user_id=user_id, limit_reached=True)
+                return
 
         payload = data.replace("sub_", "")
         cat, subject = payload.split("|", 1)
 
-        # Initialize or keep active subject session
-        cur_sess = SUBJECT_SESSIONS.get(user_id)
+        sess_key = (chat_id, 0 if is_group else user_id)
+        cur_sess = SUBJECT_SESSIONS.get(sess_key)
         if not cur_sess or cur_sess.get("subject") != subject:
-            SUBJECT_SESSIONS[user_id] = {
+            SUBJECT_SESSIONS[sess_key] = {
                 "cat": cat,
                 "subject": subject,
                 "correct": 0,
@@ -1566,7 +2434,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "active": True,
             }
 
-        seen_set = USER_SEEN.setdefault(user_id, set())
+        seen_key = chat_id if is_group else user_id
+        seen_set = USER_SEEN.setdefault(seen_key, set())
         pool = [
             q for q in QUESTIONS
             if q.get("category", "Civil") == cat
@@ -1603,14 +2472,13 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         q = random.choice(unseen_pool)
         seen_set.add(_q_sig(q))
-        if VIP_ENABLED and not is_vip_user(user_id):
+        if not is_group and VIP_ENABLED and not is_vip_user(user_id):
             increment_daily_usage(user_id, amount=1)
 
         qid = _register_sent_question(q)
         lang = get_user_lang(user_id)
         q_text, opts, exp = format_poll_content(q, lang=lang, prefix=f"[{subject}] ")
 
-        # Next MCQ + Report Question + End/Terminate Subject Test
         controls_kb = InlineKeyboardMarkup(
             [
                 [InlineKeyboardButton("➡️ अगला सवाल (Next MCQ)", callback_data=f"sub_{cat}|{subject}")],
@@ -1631,8 +2499,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         ACTIVE_POLLS[sent_poll.poll.id] = {
             "correct_id": int(q["correct_id"]),
-            "chat_id": query.message.chat_id,
+            "chat_id": chat_id,
             "is_live": False,
+            "is_group": is_group,
             "user_id": user_id,
             "subject": subject,
         }
@@ -1730,6 +2599,7 @@ async def run_structured_exam(
                 "correct_id": int(q["correct_id"]),
                 "chat_id": chat_id,
                 "is_live": True,
+                "is_group": True,
                 "user_id": 0,
                 "subject": q.get("subject", ""),
             }
@@ -1775,7 +2645,6 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
     poll_info = ACTIVE_POLLS[poll_id]
     is_correct = answer.option_ids[0] == poll_info["correct_id"]
 
-    # Sync overall progress to Google Sheet
     asyncio.create_task(sync_update_user(user.id, user.first_name, 1 if is_correct else 0, 1))
 
     chat_id = poll_info["chat_id"]
@@ -1795,8 +2664,8 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 rec["score"] -= neg
                 rec["wrong"] += 1
     else:
-        # Update Subject Test session report for this student
-        sess = SUBJECT_SESSIONS.get(user.id)
+        sess_key = (chat_id, 0 if poll_info.get("is_group") else user.id)
+        sess = SUBJECT_SESSIONS.get(sess_key)
         if sess and sess.get("active"):
             sess["total"] += 1
             if is_correct:
@@ -1896,58 +2765,183 @@ async def calculate_upsssc_rank(update: Update, raw_text: str):
     await update.message.reply_text(reply, reply_markup=btn, parse_mode="Markdown")
 
 
-# -------------------- SCHEDULERS (DAILY 9 PM + SUNDAY 7 PM + VIP/BLOCK SYNC) --------------------
-async def scheduled_daily_mcq(context: ContextTypes.DEFAULT_TYPE):
-    """रोज़ रात 9:00 PM IST — 25 सवाल (12 Civil + 5 Computer + 8 UP GS/CA, +1 / 0)"""
-    for gid in list(ACTIVE_GROUPS):
-        if not LIVE_TESTS.get(gid, {}).get("active"):
-            asyncio.create_task(run_structured_exam(gid, context, spec=DAILY_MCQ_SPEC, lang="bi"))
+# -------------------- DYNAMIC PER-GROUP SCHEDULER (CHECKS EVERY 30 SEC) --------------------
+async def minute_schedule_tick(context: ContextTypes.DEFAULT_TYPE):
+    now_ist = datetime.datetime.now(IST)
+    hm = now_ist.strftime("%H:%M")
+    stamp = now_ist.strftime("%Y-%m-%d %H:%M")
+    is_sunday = now_ist.weekday() == 6
 
+    for gid, cfg in list(GROUP_CONFIGS.items()):
+        if not cfg.get("active", False):
+            continue
 
-async def scheduled_sunday_mock(context: ContextTypes.DEFAULT_TYPE):
-    """हर रविवार शाम 7:00 PM IST — 100 सवाल (65 Civil + 15 Computer + 20 UP GS/CA, +1 / -0.25)"""
-    if datetime.datetime.now(IST).weekday() != 6:  # 6 == Sunday in Python
-        return
-    for gid in list(ACTIVE_GROUPS):
-        if not LIVE_TESTS.get(gid, {}).get("active"):
-            asyncio.create_task(run_structured_exam(gid, context, spec=SUNDAY_MOCK_SPEC, lang="bi"))
+        daily_t = str(cfg.get("daily_time", DEFAULT_DAILY_TIME)).strip()
+        if daily_t != "OFF" and daily_t == hm:
+            key = (gid, "daily")
+            if SCHEDULE_FIRED.get(key) != stamp and not LIVE_TESTS.get(gid, {}).get("active"):
+                SCHEDULE_FIRED[key] = stamp
+                logger.info(f"Scheduled Daily 25Q triggered for group {gid} at {stamp} IST")
+                asyncio.create_task(run_structured_exam(gid, context, spec=DAILY_MCQ_SPEC, lang="bi"))
+
+        if is_sunday:
+            sun_t = str(cfg.get("sunday_time", DEFAULT_SUNDAY_TIME)).strip()
+            if sun_t != "OFF" and sun_t == hm:
+                key = (gid, "sunday")
+                if SCHEDULE_FIRED.get(key) != stamp and not LIVE_TESTS.get(gid, {}).get("active"):
+                    SCHEDULE_FIRED[key] = stamp
+                    logger.info(f"Scheduled Sunday 100Q triggered for group {gid} at {stamp} IST")
+                    asyncio.create_task(run_structured_exam(gid, context, spec=SUNDAY_MOCK_SPEC, lang="bi"))
 
 
 async def periodic_sheet_sync(context: ContextTypes.DEFAULT_TYPE):
     await sync_load_vips()
     await sync_load_blocked()
+    await sync_load_groups()
 
 
-# -------------------- RENDER FREE HEALTH SERVER --------------------
+# -------------------- RENDER HEALTH + OFFLINE QR + UPI REDIRECT SERVER --------------------
 async def health_check(request):
     return web.Response(text="The Professor UPSSSC JE Bot is Running 24/7!")
+
+
+async def qr_png_route(request):
+    uid_raw = (request.query.get("uid") or "").strip()
+    uid_int = int(uid_raw) if uid_raw.isdigit() else None
+    png_bytes = get_vip_qr_png_bytes(user_id=uid_int)
+    return web.Response(body=png_bytes, content_type="image/png")
+
+
+async def upi_pay_redirect_page(request):
+    uid_raw = (request.query.get("uid") or "").strip()
+    uid_int = int(uid_raw) if uid_raw.isdigit() else None
+
+    upi_query = build_upi_query(uid_int)
+    upi_generic = f"upi://pay?{upi_query}"
+    upi_phonepe = f"phonepe://pay?{upi_query}"
+    upi_gpay = f"tez://upi/pay?{upi_query}"
+    upi_paytm = f"paytmmp://pay?{upi_query}"
+    qr_src = f"/qr.png?uid={uid_int}" if uid_int else "/qr.png"
+
+    esc_upi = html.escape(UPI_ID)
+    esc_name = html.escape(UPI_NAME)
+    esc_dur = html.escape(_vip_duration_label(VIP_DAYS))
+    esc_generic = html.escape(upi_generic, quote=True)
+    esc_phonepe = html.escape(upi_phonepe, quote=True)
+    esc_gpay = html.escape(upi_gpay, quote=True)
+    esc_paytm = html.escape(upi_paytm, quote=True)
+    esc_qr = html.escape(qr_src, quote=True)
+    js_generic = json.dumps(upi_generic)
+    js_upi_id = json.dumps(UPI_ID)
+
+    page_html = f"""<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pay ₹{VIP_PRICE} — {esc_name}</title>
+  <style>
+    * {{ box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }}
+    body {{ margin: 0; background: #0f172a; color: #f8fafc; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }}
+    .card {{ width: 100%; max-width: 420px; background: #1e293b; border-radius: 18px; padding: 22px; box-shadow: 0 20px 40px rgba(0,0,0,0.45); text-align: center; border: 1px solid #334155; }}
+    h1 {{ font-size: 20px; margin: 0 0 6px; color: #facc15; }}
+    .sub {{ font-size: 14px; color: #cbd5e1; margin-bottom: 16px; }}
+    .amt {{ font-size: 32px; font-weight: 800; color: #4ade80; margin: 6px 0 14px; }}
+    .btn {{ display: block; width: 100%; padding: 13px 16px; margin: 10px 0; border-radius: 12px; text-decoration: none; font-weight: 700; font-size: 15px; color: #fff; border: none; cursor: pointer; }}
+    .btn-main {{ background: #16a34a; }}
+    .btn-pp {{ background: #5f259f; }}
+    .btn-gp {{ background: #1a73e8; }}
+    .btn-ptm {{ background: #00baf2; color: #0b1324; }}
+    .btn-copy {{ background: #334155; color: #f8fafc; }}
+    .upi-box {{ background: #0f172a; padding: 10px 12px; border-radius: 10px; font-family: monospace; font-size: 15px; margin: 12px 0 8px; border: 1px dashed #475569; word-break: break-all; }}
+    .qr-wrap {{ margin: 16px auto 10px; background: #fff; padding: 10px; border-radius: 12px; width: 210px; }}
+    .qr-wrap img {{ width: 190px; height: 190px; display: block; }}
+    .note {{ font-size: 12.5px; color: #94a3b8; margin-top: 12px; line-height: 1.5; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>👑 {esc_name} — VIP Pass</h1>
+    <div class="sub">वैधता: {esc_dur}</div>
+    <div class="amt">₹{VIP_PRICE}</div>
+
+    <a class="btn btn-main" href="{esc_generic}">⚡ किसी भी UPI ऐप से पेमेंट करें</a>
+    <a class="btn btn-pp" href="{esc_phonepe}">🟣 PhonePe से पेमेंट करें</a>
+    <a class="btn btn-gp" href="{esc_gpay}">🔵 Google Pay (GPay) से पेमेंट करें</a>
+    <a class="btn btn-ptm" href="{esc_paytm}">🩵 Paytm से पेमेंट करें</a>
+
+    <div class="upi-box">{esc_upi}</div>
+    <button class="btn btn-copy" onclick="copyUpi()">📋 UPI ID कॉपी करें</button>
+
+    <div class="qr-wrap">
+      <img src="{esc_qr}" alt="UPI QR Code" />
+    </div>
+    <div class="note">
+      पेमेंट पूरा होने के बाद स्क्रीनशॉट लेकर वापस Telegram बॉट में भेज दें — आपका VIP पास 1 मिनट में एक्टिवेट हो जाएगा।
+    </div>
+  </div>
+  <script>
+    function copyUpi() {{
+      const txt = {js_upi_id};
+      if (navigator.clipboard) {{
+        navigator.clipboard.writeText(txt).then(() => alert("UPI ID कॉपी हो गई: " + txt));
+      }} else {{
+        prompt("UPI ID कॉपी करें:", txt);
+      }}
+    }}
+    window.addEventListener("load", function() {{
+      setTimeout(function() {{
+        window.location.href = {js_generic};
+      }}, 350);
+    }});
+  </script>
+</body>
+</html>"""
+    return web.Response(text=page_html, content_type="text/html")
 
 
 async def main():
     await sync_load_leaderboard()
     await sync_load_vips()
     await sync_load_blocked()
+    await sync_load_groups()
 
     app = ApplicationBuilder().token(TOKEN).build()
 
+    # Standard User Slash Commands
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("quiz", cmd_quiz))
+    app.add_handler(CommandHandler("subject", cmd_subject))
+    app.add_handler(CommandHandler("mock", cmd_mock))
+    app.add_handler(CommandHandler("daily", cmd_daily))
+    app.add_handler(CommandHandler("score", cmd_score))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("vip", vip_info_command))
+    app.add_handler(CommandHandler("stoptest", stop_test_command))
+
+    # Admin Control Commands
+    app.add_handler(CommandHandler("sheettest", admin_sheet_test))
     app.add_handler(CommandHandler("stats", admin_stats))
     app.add_handler(CommandHandler("sync", admin_sync_bank))
+    app.add_handler(CommandHandler("syncvip", admin_sync_all_sheets))
+    app.add_handler(CommandHandler("syncsheet", admin_sync_all_sheets))
     app.add_handler(CommandHandler("addvip", admin_add_vip))
     app.add_handler(CommandHandler("removevip", admin_remove_vip))
     app.add_handler(CommandHandler("viplist", admin_vip_list))
-    app.add_handler(CommandHandler("syncvip", admin_sync_vip))
     app.add_handler(CommandHandler("vipmode", admin_vip_mode))
     app.add_handler(CommandHandler("addgroup", admin_add_group))
     app.add_handler(CommandHandler("removegroup", admin_remove_group))
     app.add_handler(CommandHandler("groups", admin_list_groups))
+    app.add_handler(CommandHandler("schedules", admin_list_groups))
+    app.add_handler(CommandHandler("setdaily", admin_set_daily_time))
+    app.add_handler(CommandHandler("setsunday", admin_set_sunday_time))
+    app.add_handler(CommandHandler("groupsubject", admin_group_subject_toggle))
     app.add_handler(CommandHandler("livetest", admin_livetest))
     app.add_handler(CommandHandler("dailytest", admin_livetest))
     app.add_handler(CommandHandler("sundaytest", admin_sundaytest))
     app.add_handler(CommandHandler("grandtest", admin_sundaytest))
-    app.add_handler(CommandHandler("stoptest", stop_test_command))
     app.add_handler(CommandHandler("broadcast", admin_broadcast))
+
     app.add_handler(MessageHandler(filters.PHOTO, handle_payment_screenshot))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_admin_pdf))
     app.add_handler(CallbackQueryHandler(callback_router))
@@ -1955,34 +2949,42 @@ async def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu))
 
     if app.job_queue:
-        # 1. रोज़ रात 9:00 PM IST — Daily 25Q MCQ
-        app.job_queue.run_daily(
-            scheduled_daily_mcq,
-            time=datetime.time(hour=21, minute=0, tzinfo=IST),
-        )
-        # 2. हर रविवार शाम 7:00 PM IST — Sunday 100Q Grand Mock (weekday() == 6 guard inside)
-        app.job_queue.run_daily(
-            scheduled_sunday_mock,
-            time=datetime.time(hour=19, minute=0, tzinfo=IST),
-        )
-        # 3. हर 30 मिनट में VIP_Users और Blocked_Questions शीट से ऑटो-सिंक
-        app.job_queue.run_repeating(periodic_sheet_sync, interval=1800, first=1800)
+        app.job_queue.run_repeating(minute_schedule_tick, interval=30, first=10)
+        app.job_queue.run_repeating(periodic_sheet_sync, interval=900, first=900)
 
     web_app = web.Application()
     web_app.router.add_get("/", health_check)
+    web_app.router.add_get("/pay", upi_pay_redirect_page)
+    web_app.router.add_get("/qr.png", qr_png_route)
     runner = web.AppRunner(web_app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
     await app.initialize()
+    try:
+        await app.bot.set_my_commands(
+            [
+                BotCommand("start", "Start the bot"),
+                BotCommand("subject", "Subject-wise Bilingual MCQ"),
+                BotCommand("quiz", "Random MCQ"),
+                BotCommand("daily", "Daily 25Q MCQ"),
+                BotCommand("mock", "Full Mock Test"),
+                BotCommand("score", "My Progress & VIP Status"),
+                BotCommand("vip", "VIP Pass (QR & UPI)"),
+                BotCommand("help", "Help & Commands"),
+            ]
+        )
+    except Exception as e:
+        logger.warning(f"set_my_commands skipped: {e}")
+
     await app.start()
     await app.updater.start_polling()
 
     asyncio.create_task(background_preloader())
 
     logger.info(
-        f"Bot & Health Server live on port {PORT} | Groups: {sorted(ACTIVE_GROUPS)} | VIP: ₹{VIP_PRICE}/{VIP_DAYS}D"
+        f"Bot & Health Server live on port {PORT} | Active Groups: {sorted(get_active_group_ids())} | VIP: ₹{VIP_PRICE}/{VIP_DAYS}D"
     )
     await asyncio.Event().wait()
 
