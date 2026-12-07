@@ -4,6 +4,7 @@ import json
 import random
 import asyncio
 import datetime
+import time
 import logging
 import html
 import hashlib
@@ -57,14 +58,20 @@ PORT = int(os.getenv("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
 QUESTIONS_FILE = "questions.json"
 GROUPS_FILE = "active_groups.json"
+SEEN_HISTORY_FILE = "seen_history.json"
 TMP_PDF_DIR = "/tmp/professor_docs"
 
+# Anti-Repeat Cooldown (default 3 days = 72 hours; never repeats same day!)
+REPEAT_COOLDOWN_DAYS = float(os.getenv("REPEAT_COOLDOWN_DAYS", "3"))
+REPEAT_COOLDOWN_SEC = max(24.0, REPEAT_COOLDOWN_DAYS * 24.0) * 3600.0
+SAME_DAY_BLOCK_SEC = 24.0 * 3600.0
+
 # Background Pre-Loader settings
-PRELOAD_MIN_CIVIL = int(os.getenv("PRELOAD_MIN_CIVIL", "5"))
-PRELOAD_MIN_COMPUTER = int(os.getenv("PRELOAD_MIN_COMPUTER", "16"))
-PRELOAD_MIN_UPGS = int(os.getenv("PRELOAD_MIN_UPGS", "10"))
-PRELOAD_BATCH_SIZE = int(os.getenv("PRELOAD_BATCH_SIZE", "6"))
-PRELOAD_SLEEP_SEC = float(os.getenv("PRELOAD_SLEEP_SEC", "5.5"))
+PRELOAD_MIN_CIVIL = int(os.getenv("PRELOAD_MIN_CIVIL", "8"))
+PRELOAD_MIN_COMPUTER = int(os.getenv("PRELOAD_MIN_COMPUTER", "20"))
+PRELOAD_MIN_UPGS = int(os.getenv("PRELOAD_MIN_UPGS", "14"))
+PRELOAD_BATCH_SIZE = int(os.getenv("PRELOAD_BATCH_SIZE", "8"))
+PRELOAD_SLEEP_SEC = float(os.getenv("PRELOAD_SLEEP_SEC", "6.0"))
 
 # VIP & Daily Free Quota Configuration (₹159 for 365 Days / 1 Year)
 VIP_ENABLED = os.getenv("VIP_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
@@ -526,7 +533,7 @@ USER_CACHE: Dict[int, dict] = {}
 VIP_CACHE: Dict[int, dict] = {}
 BLOCKED_SIGS: Set[str] = set()
 DAILY_USAGE: Dict[int, dict] = {}
-USER_SEEN: Dict[int, Set[str]] = {}
+SEEN_HISTORY: Dict[str, Dict[str, float]] = {}  # {scope_key: {q_sig: epoch_ts}}
 USER_LANG: Dict[int, str] = {}
 SUBJECT_SESSIONS: Dict[Tuple[int, int], dict] = {}
 ACTIVE_POLLS: Dict[str, dict] = {}
@@ -598,6 +605,118 @@ def _purge_blocked_from_memory():
     QUESTIONS = [q for q in QUESTIONS if _q_sig(q) not in BLOCKED_SIGS]
     if len(QUESTIONS) != before:
         save_bank(QUESTIONS, QUESTIONS_FILE, overwrite=True)
+
+
+# -------------------- 3-DAY (72-HOUR) ANTI-REPEAT COOLDOWN ENGINE --------------------
+def _load_seen_history():
+    global SEEN_HISTORY
+    if not os.path.exists(SEEN_HISTORY_FILE):
+        return
+    try:
+        with open(SEEN_HISTORY_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return
+        cutoff = time.time() - REPEAT_COOLDOWN_SEC
+        cleaned: Dict[str, Dict[str, float]] = {}
+        for scope, rec in raw.items():
+            if not isinstance(rec, dict):
+                continue
+            valid = {sig: float(ts) for sig, ts in rec.items() if float(ts) > cutoff}
+            if valid:
+                cleaned[str(scope)] = valid
+        SEEN_HISTORY = cleaned
+    except Exception as e:
+        logger.warning(f"Seen history load error: {e}")
+
+
+def _save_seen_history():
+    try:
+        cutoff = time.time() - REPEAT_COOLDOWN_SEC
+        compact: Dict[str, Dict[str, float]] = {}
+        for scope, rec in list(SEEN_HISTORY.items()):
+            valid = {sig: ts for sig, ts in rec.items() if ts > cutoff}
+            if valid:
+                compact[scope] = valid
+            else:
+                SEEN_HISTORY.pop(scope, None)
+        tmp = f"{SEEN_HISTORY_FILE}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(compact, f)
+        os.replace(tmp, SEEN_HISTORY_FILE)
+    except Exception as e:
+        logger.warning(f"Seen history save error: {e}")
+
+
+def _scope_key(chat_id: int, user_id: int, is_group: bool) -> str:
+    return f"g_{chat_id}" if is_group else f"u_{user_id}"
+
+
+def _last_seen_ts(scope: str, sig: str) -> float:
+    return float(SEEN_HISTORY.get(scope, {}).get(sig, 0.0))
+
+
+def is_in_cooldown(scope: str, sig: str, window_sec: float = REPEAT_COOLDOWN_SEC) -> bool:
+    ts = _last_seen_ts(scope, sig)
+    if ts <= 0.0:
+        return False
+    return (time.time() - ts) < window_sec
+
+
+def mark_question_seen(scope: str, q: dict, persist: bool = True):
+    sig = _q_sig(q)
+    if not sig:
+        return
+    now_ts = time.time()
+    rec = SEEN_HISTORY.setdefault(scope, {})
+    rec[sig] = now_ts
+    cutoff = now_ts - REPEAT_COOLDOWN_SEC
+    for old_sig in [k for k, v in rec.items() if v <= cutoff]:
+        rec.pop(old_sig, None)
+    if persist:
+        _save_seen_history()
+
+
+def _difficulty_weight(q: dict) -> float:
+    diff = str(q.get("difficulty", "")).strip().lower()
+    qtype = str(q.get("question_type", "")).strip().lower()
+    if "hard" in diff or "tricky" in diff or "tricky" in qtype or "trap" in qtype:
+        return 3.0
+    if "moderate" in diff:
+        return 2.0
+    return 1.0
+
+
+def pick_weighted_question(pool: List[dict]) -> dict:
+    weights = [_difficulty_weight(q) for q in pool]
+    return random.choices(pool, weights=weights, k=1)[0]
+
+
+def pick_best_from_pool(pool: List[dict], scope: str) -> Tuple[Optional[dict], int, bool]:
+    """
+    Returns (chosen_question, fresh_count_before_pick, was_fresh_72h).
+    Priority:
+      1. Completely fresh (not seen in last REPEAT_COOLDOWN_DAYS, default 3 days) — weighted toward Hard/Tricky.
+      2. Older than 24 hours (strictly NOT asked today) — picks oldest seen first.
+      3. Last-resort fallback (only if bank refill failed & every question was asked today) — picks absolute oldest.
+    """
+    if not pool:
+        return None, 0, False
+
+    fresh_72h = [q for q in pool if not is_in_cooldown(scope, _q_sig(q), REPEAT_COOLDOWN_SEC)]
+    if fresh_72h:
+        return pick_weighted_question(fresh_72h), len(fresh_72h), True
+
+    not_today = [q for q in pool if not is_in_cooldown(scope, _q_sig(q), SAME_DAY_BLOCK_SEC)]
+    if not_today:
+        not_today.sort(key=lambda q: _last_seen_ts(scope, _q_sig(q)))
+        return not_today[0], 0, False
+
+    oldest_sorted = sorted(pool, key=lambda q: _last_seen_ts(scope, _q_sig(q)))
+    return oldest_sorted[0], 0, False
+
+
+_load_seen_history()
 
 
 # -------------------- VIP & DAILY QUOTA HELPERS --------------------
@@ -1093,25 +1212,93 @@ def _get_bucket_pools() -> Tuple[List[dict], List[dict], List[dict]]:
     return civil_pool, comp_pool, upgs_pool
 
 
+def _select_bucket_without_repeat(pool: List[dict], count: int, scope: str, diverse_subjects: bool = False) -> List[dict]:
+    if not pool or count <= 0:
+        return []
+
+    fresh = [q for q in pool if not is_in_cooldown(scope, _q_sig(q), REPEAT_COOLDOWN_SEC)]
+    older_24h = sorted(
+        [q for q in pool if is_in_cooldown(scope, _q_sig(q), REPEAT_COOLDOWN_SEC) and not is_in_cooldown(scope, _q_sig(q), SAME_DAY_BLOCK_SEC)],
+        key=lambda q: _last_seen_ts(scope, _q_sig(q)),
+    )
+    today_oldest = sorted(
+        [q for q in pool if is_in_cooldown(scope, _q_sig(q), SAME_DAY_BLOCK_SEC)],
+        key=lambda q: _last_seen_ts(scope, _q_sig(q)),
+    )
+
+    selected: List[dict] = []
+    chosen_sigs: Set[str] = set()
+
+    if diverse_subjects and fresh:
+        by_sub: Dict[str, List[dict]] = {}
+        for q in fresh:
+            by_sub.setdefault(str(q.get("subject", "Civil")), []).append(q)
+        for sub_list in by_sub.values():
+            sub_list.sort(key=lambda q: (_difficulty_weight(q) + random.random()), reverse=True)
+        sub_keys = list(by_sub.keys())
+        random.shuffle(sub_keys)
+        while len(selected) < count and sub_keys:
+            next_keys = []
+            for sk in sub_keys:
+                if len(selected) >= count:
+                    break
+                if by_sub[sk]:
+                    cand = by_sub[sk].pop(0)
+                    sig = _q_sig(cand)
+                    if sig not in chosen_sigs:
+                        selected.append(cand)
+                        chosen_sigs.add(sig)
+                if by_sub[sk]:
+                    next_keys.append(sk)
+            sub_keys = next_keys
+    else:
+        fresh_ranked = sorted(fresh, key=lambda q: (_difficulty_weight(q) + random.random() * 1.5), reverse=True)
+        for cand in fresh_ranked:
+            if len(selected) >= count:
+                break
+            sig = _q_sig(cand)
+            if sig not in chosen_sigs:
+                selected.append(cand)
+                chosen_sigs.add(sig)
+
+    for fallback_list in (older_24h, today_oldest):
+        if len(selected) >= count:
+            break
+        for cand in fallback_list:
+            if len(selected) >= count:
+                break
+            sig = _q_sig(cand)
+            if sig not in chosen_sigs:
+                selected.append(cand)
+                chosen_sigs.add(sig)
+
+    return selected
+
+
 async def assemble_exam_paper(
     civil_n: int,
     comp_n: int,
     upgs_n: int,
+    chat_id: int = 0,
 ) -> Tuple[List[dict], Dict[str, int]]:
+    scope = f"g_{chat_id}"
     civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
 
+    def _fresh_cnt(items: List[dict]) -> int:
+        return sum(1 for q in items if not is_in_cooldown(scope, _q_sig(q), REPEAT_COOLDOWN_SEC))
+
     tries = 0
-    while len(comp_pool) < comp_n and tries < 3:
-        need = min(10, max(6, comp_n - len(comp_pool) + 2))
+    while _fresh_cnt(comp_pool) < comp_n and tries < 3:
+        need = min(12, max(8, comp_n - _fresh_cnt(comp_pool) + 2))
         await _silent_refill_subject("Non-Tech", COMPUTER_SUBJECT, count=need)
         civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
         tries += 1
 
     up_cycle = ["UP General Knowledge", "UP Current Affairs", "General Studies"]
     tries = 0
-    while len(upgs_pool) < upgs_n and tries < 4:
+    while _fresh_cnt(upgs_pool) < upgs_n and tries < 4:
         sub_pick = up_cycle[tries % len(up_cycle)]
-        need = min(10, max(6, upgs_n - len(upgs_pool) + 2))
+        need = min(12, max(8, upgs_n - _fresh_cnt(upgs_pool) + 2))
         await _silent_refill_subject("Non-Tech", sub_pick, count=need)
         civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
         tries += 1
@@ -1119,16 +1306,16 @@ async def assemble_exam_paper(
     civil_subs = list(SUBJECTS_BY_CATEGORY.get("Civil", []))
     random.shuffle(civil_subs)
     tries = 0
-    while len(civil_pool) < civil_n and tries < 8:
+    while _fresh_cnt(civil_pool) < civil_n and tries < 8:
         sub_pick = civil_subs[tries % len(civil_subs)]
-        need = min(12, max(8, civil_n - len(civil_pool)))
+        need = min(12, max(8, civil_n - _fresh_cnt(civil_pool)))
         await _silent_refill_subject("Civil", sub_pick, count=need)
         civil_pool, comp_pool, upgs_pool = _get_bucket_pools()
         tries += 1
 
-    picked_civil = random.sample(civil_pool, min(civil_n, len(civil_pool)))
-    picked_comp = random.sample(comp_pool, min(comp_n, len(comp_pool)))
-    picked_upgs = random.sample(upgs_pool, min(upgs_n, len(upgs_pool)))
+    picked_civil = _select_bucket_without_repeat(civil_pool, civil_n, scope, diverse_subjects=True)
+    picked_comp = _select_bucket_without_repeat(comp_pool, comp_n, scope, diverse_subjects=False)
+    picked_upgs = _select_bucket_without_repeat(upgs_pool, upgs_n, scope, diverse_subjects=True)
 
     paper = picked_civil + picked_comp + picked_upgs
     return paper, {
@@ -1191,27 +1378,31 @@ async def send_random_mcq(message, user_id: int, chat_id: int, is_group: bool = 
             await send_vip_offer(message, user_id=user_id, limit_reached=True)
             return
 
-    seen_set = USER_SEEN.setdefault(user_id, set())
+    scope = _scope_key(chat_id, user_id, is_group)
     pool = [q for q in QUESTIONS if _q_sig(q) not in BLOCKED_SIGS]
-    unseen_pool = [q for q in pool if _q_sig(q) not in seen_set]
+    q, fresh_cnt, was_fresh = pick_best_from_pool(pool, scope)
 
-    if not unseen_pool:
-        wait_msg = await message.reply_text("⏳ प्रश्न लोड हो रहा है...")
-        pick_sub = random.choice(SUBJECTS_BY_CATEGORY["Civil"])
-        await _silent_refill_subject("Civil", pick_sub, count=DEFAULT_BATCH_SIZE)
+    if not was_fresh:
+        wait_msg = await message.reply_text("⏳ नया कठिन प्रश्न तैयार हो रहा है...")
+        pick_cat = random.choice(["Civil", "Civil", "Non-Tech"])
+        pick_sub = random.choice(get_subjects_by_category(pick_cat))
+        await _silent_refill_subject(pick_cat, pick_sub, count=DEFAULT_BATCH_SIZE)
         try:
             await wait_msg.delete()
         except Exception:
             pass
         pool = [q for q in QUESTIONS if _q_sig(q) not in BLOCKED_SIGS]
-        unseen_pool = [q for q in pool if _q_sig(q) not in seen_set] or pool
+        q, fresh_cnt, was_fresh = pick_best_from_pool(pool, scope)
 
-    if not unseen_pool:
+    if q is None:
         await message.reply_text("⚠️ अभी नेटवर्क व्यस्त है, कृपया 5 सेकंड बाद पुनः प्रयास करें।")
         return
 
-    q = random.choice(unseen_pool)
-    seen_set.add(_q_sig(q))
+    if fresh_cnt <= 5:
+        pick_sub = random.choice(SUBJECTS_BY_CATEGORY["Civil"])
+        asyncio.create_task(_silent_refill_subject("Civil", pick_sub, count=DEFAULT_BATCH_SIZE))
+
+    mark_question_seen(scope, q)
     if not is_group and VIP_ENABLED and not is_vip_user(user_id):
         increment_daily_usage(user_id, amount=1)
 
@@ -1480,6 +1671,8 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🏗️ Civil स्टॉक: *{len(civil_pool):,}*\n"
         f"💻 Computer स्टॉक: *{len(comp_pool):,}*\n"
         f"🗺️ UP GS & CA स्टॉक: *{len(upgs_pool):,}*\n"
+        f"🔥 Hard/Tricky सवाल: *{sum(1 for q in QUESTIONS if str(q.get('difficulty', '')).lower() == 'hard'):,}*\n"
+        f"🔁 रिपीट कूलडाउन: *{int(REPEAT_COOLDOWN_DAYS)} दिन* (एक ही दिन में 0 रिपीट)\n"
         f"🚫 ब्लॉक सवाल: *{len(BLOCKED_SIGS)}*",
         parse_mode="Markdown",
     )
@@ -1491,9 +1684,10 @@ async def admin_sync_bank(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     save_bank([], QUESTIONS_FILE, overwrite=True)
     QUESTIONS = []
-    USER_SEEN.clear()
+    SEEN_HISTORY.clear()
+    _save_seen_history()
     asyncio.create_task(background_preloader())
-    await update.message.reply_text("✅ पुराना स्टॉक साफ़ हो गया। बैकग्राउंड में सभी विषयों के नए बाइलिंगुअल प्रश्न लोड शुरू हो गए हैं।")
+    await update.message.reply_text("✅ पुराना स्टॉक साफ़ हो गया। बैकग्राउंड में सभी विषयों के नए *Hard & Tricky* बाइलिंगुअल प्रश्न लोड शुरू हो गए हैं।", parse_mode="Markdown")
 
 
 async def admin_add_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2434,18 +2628,17 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "active": True,
             }
 
-        seen_key = chat_id if is_group else user_id
-        seen_set = USER_SEEN.setdefault(seen_key, set())
+        scope = _scope_key(chat_id, user_id, is_group)
         pool = [
             q for q in QUESTIONS
             if q.get("category", "Civil") == cat
             and q.get("subject") == subject
             and _q_sig(q) not in BLOCKED_SIGS
         ]
-        unseen_pool = [q for q in pool if _q_sig(q) not in seen_set]
+        q, fresh_cnt, was_fresh = pick_best_from_pool(pool, scope)
 
-        if not unseen_pool:
-            wait_msg = await query.message.reply_text("⏳ प्रश्न लोड हो रहा है...")
+        if not was_fresh:
+            wait_msg = await query.message.reply_text("⏳ नए कठिन प्रश्न लोड हो रहे हैं...")
             await _silent_refill_subject(cat, subject, count=DEFAULT_BATCH_SIZE)
             try:
                 await wait_msg.delete()
@@ -2457,21 +2650,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 and q.get("subject") == subject
                 and _q_sig(q) not in BLOCKED_SIGS
             ]
-            unseen_pool = [q for q in pool if _q_sig(q) not in seen_set]
+            q, fresh_cnt, was_fresh = pick_best_from_pool(pool, scope)
 
-        if not unseen_pool and pool:
-            unseen_pool = pool
-            asyncio.create_task(_silent_refill_subject(cat, subject, count=DEFAULT_BATCH_SIZE))
-
-        if not unseen_pool:
+        if q is None:
             await query.message.reply_text("⚠️ अभी नेटवर्क व्यस्त है, कृपया 5 सेकंड बाद पुनः प्रयास करें।")
             return
 
-        if len(unseen_pool) <= 3:
+        if fresh_cnt <= 5:
             asyncio.create_task(_silent_refill_subject(cat, subject, count=DEFAULT_BATCH_SIZE))
 
-        q = random.choice(unseen_pool)
-        seen_set.add(_q_sig(q))
+        mark_question_seen(scope, q)
         if not is_group and VIP_ENABLED and not is_vip_user(user_id):
             increment_daily_usage(user_id, amount=1)
 
@@ -2534,6 +2722,7 @@ async def run_structured_exam(
             civil_n=int(spec["civil"]),
             comp_n=int(spec["computer"]),
             upgs_n=int(spec["upgs"]),
+            chat_id=chat_id,
         )
         try:
             await wait_msg.delete()
@@ -2603,6 +2792,7 @@ async def run_structured_exam(
                 "user_id": 0,
                 "subject": q.get("subject", ""),
             }
+            mark_question_seen(f"g_{chat_id}", q, persist=False)
             asked_count += 1
             await asyncio.sleep(27)
 
@@ -2631,6 +2821,7 @@ async def run_structured_exam(
     except Exception as e:
         logger.warning(f"Structured exam error in chat {chat_id}: {e}")
     finally:
+        _save_seen_history()
         LIVE_TESTS[chat_id]["active"] = False
         LIVE_TESTS[chat_id]["stop_requested"] = False
 
