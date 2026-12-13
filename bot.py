@@ -46,6 +46,9 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
 logger = logging.getLogger("professor_je_bot")
 
 # ================= CONFIGURATION (Render Environment Variables) =================
@@ -83,6 +86,13 @@ SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@theprofessorST").strip()
 UPI_NAME = os.getenv("UPI_NAME", "The Professor JE").strip()
 VIP_QR_URL = os.getenv("VIP_QR_URL", "").strip()
 PUBLIC_BASE_URL = (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+USE_WEBHOOK = os.getenv("USE_WEBHOOK", "true").strip().lower() in ("1", "true", "yes", "on")
+WEBHOOK_PATH = "/webhook"
+WEBHOOK_SECRET = (
+    os.getenv("WEBHOOK_SECRET", "").strip()
+    or hashlib.sha256(f"prof-je-wh:{TOKEN}".encode("utf-8")).hexdigest()[:32]
+)
+RUNTIME_MODE = "Starting"
 
 # Default Per-Group Timings (Override anytime per group via /setdaily & /setsunday or Group_Schedules Sheet)
 DEFAULT_DAILY_TIME = os.getenv("DEFAULT_DAILY_TIME", "21:00").strip()
@@ -1587,6 +1597,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg += (
             "\n\n🛠️ *ADMIN कंट्रोल कमांड (बिना कोड बदले):*\n"
             "• `/sheettest` — Google Sheet सिंक की लाइव जांच\n"
+            "• `/webhookinfo` — Webhook स्टेटस और पेंडिंग अपडेट्स देखें\n"
             "• `/syncsheet` — VIP + Groups + Blocked तुरंत सिंक करें\n"
             "• `/groups` या `/schedules` — सभी ग्रुप और उनके टाइम देखें\n"
             "• `/addgroup [-100xxx]` / `/removegroup [-100xxx]` — ग्रुप ON/OFF\n"
@@ -1654,6 +1665,29 @@ async def admin_sheet_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def admin_webhook_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        info = await context.bot.get_webhook_info()
+        wh_url = info.url or "(Not Set — Polling Mode)"
+        last_err = info.last_error_message or "None ✅"
+        await update.message.reply_text(
+            f"🌐 *Webhook Status Report*\n\n"
+            f"• मोड: *{RUNTIME_MODE}*\n"
+            f"• URL: `{wh_url}`\n"
+            f"• पेंडिंग अपडेट्स: *{info.pending_update_count}*\n"
+            f"• आखिरी एरर: `{last_err}`",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ Webhook जानकारी नहीं मिल सकी: `{e}`", parse_mode="Markdown")
+
+
+async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.warning(f"Handled bot exception: {context.error}")
+
+
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if ADMIN_ID != 0 and update.effective_user.id != ADMIN_ID:
         return
@@ -1663,6 +1697,7 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     active_grps = get_active_group_ids()
     await update.message.reply_text(
         f"📊 *Admin Dashboard*\n\n"
+        f"🌐 कनेक्शन मोड: *{RUNTIME_MODE}*\n"
         f"👥 कुल रजिस्टर्ड छात्र: *{len(USER_CACHE)}*\n"
         f"👑 सक्रिय VIP छात्र: *{active_vips}* (₹{VIP_PRICE}/{VIP_DAYS}D)\n"
         f"🔒 VIP लॉक मोड: *{'ON' if VIP_ENABLED else 'OFF'}* (फ्री: {FREE_DAILY_LIMIT}/दिन)\n"
@@ -2986,14 +3021,31 @@ async def minute_schedule_tick(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def periodic_sheet_sync(context: ContextTypes.DEFAULT_TYPE):
-    await sync_load_vips()
-    await sync_load_blocked()
-    await sync_load_groups()
+    await asyncio.gather(
+        sync_load_vips(),
+        sync_load_blocked(),
+        sync_load_groups(),
+        return_exceptions=True,
+    )
+    if RUNTIME_MODE == "Webhook" and PUBLIC_BASE_URL.startswith("https://"):
+        expected_url = f"{PUBLIC_BASE_URL}{WEBHOOK_PATH}"
+        try:
+            info = await context.bot.get_webhook_info()
+            if info.url != expected_url:
+                await context.bot.set_webhook(
+                    url=expected_url,
+                    secret_token=WEBHOOK_SECRET,
+                    allowed_updates=Update.ALL_TYPES,
+                    drop_pending_updates=False,
+                )
+                logger.info(f"Webhook auto-restored to {expected_url}")
+        except Exception as e:
+            logger.warning(f"Webhook health check error: {e}")
 
 
 # -------------------- RENDER HEALTH + OFFLINE QR + UPI REDIRECT SERVER --------------------
 async def health_check(request):
-    return web.Response(text="The Professor UPSSSC JE Bot is Running 24/7!")
+    return web.Response(text=f"The Professor UPSSSC JE Bot is Running 24/7! (Mode: {RUNTIME_MODE})")
 
 
 async def qr_png_route(request):
@@ -3092,12 +3144,24 @@ async def upi_pay_redirect_page(request):
 
 
 async def main():
-    await sync_load_leaderboard()
-    await sync_load_vips()
-    await sync_load_blocked()
-    await sync_load_groups()
+    global RUNTIME_MODE
 
-    app = ApplicationBuilder().token(TOKEN).build()
+    await asyncio.gather(
+        sync_load_leaderboard(),
+        sync_load_vips(),
+        sync_load_blocked(),
+        sync_load_groups(),
+        return_exceptions=True,
+    )
+
+    webhook_mode = USE_WEBHOOK and PUBLIC_BASE_URL.startswith("https://")
+
+    if webhook_mode:
+        app = ApplicationBuilder().token(TOKEN).updater(None).build()
+        RUNTIME_MODE = "Webhook"
+    else:
+        app = ApplicationBuilder().token(TOKEN).build()
+        RUNTIME_MODE = "Polling"
 
     # Standard User Slash Commands
     app.add_handler(CommandHandler("start", start))
@@ -3112,6 +3176,7 @@ async def main():
 
     # Admin Control Commands
     app.add_handler(CommandHandler("sheettest", admin_sheet_test))
+    app.add_handler(CommandHandler("webhookinfo", admin_webhook_info))
     app.add_handler(CommandHandler("stats", admin_stats))
     app.add_handler(CommandHandler("sync", admin_sync_bank))
     app.add_handler(CommandHandler("syncvip", admin_sync_all_sheets))
@@ -3138,19 +3203,11 @@ async def main():
     app.add_handler(CallbackQueryHandler(callback_router))
     app.add_handler(PollAnswerHandler(handle_poll_answer))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu))
+    app.add_error_handler(global_error_handler)
 
     if app.job_queue:
         app.job_queue.run_repeating(minute_schedule_tick, interval=30, first=10)
         app.job_queue.run_repeating(periodic_sheet_sync, interval=900, first=900)
-
-    web_app = web.Application()
-    web_app.router.add_get("/", health_check)
-    web_app.router.add_get("/pay", upi_pay_redirect_page)
-    web_app.router.add_get("/qr.png", qr_png_route)
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
 
     await app.initialize()
     try:
@@ -3170,14 +3227,69 @@ async def main():
         logger.warning(f"set_my_commands skipped: {e}")
 
     await app.start()
-    await app.updater.start_polling()
+
+    async def telegram_webhook_handler(request: web.Request) -> web.Response:
+        if request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != WEBHOOK_SECRET:
+            return web.Response(status=403, text="Forbidden")
+        try:
+            payload = await request.json()
+            update = Update.de_json(payload, app.bot)
+            if update is not None:
+                await app.update_queue.put(update)
+        except Exception as e:
+            logger.warning(f"Webhook update parse error: {e}")
+        return web.Response(text="OK")
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health_check)
+    web_app.router.add_get("/health", health_check)
+    web_app.router.add_get("/pay", upi_pay_redirect_page)
+    web_app.router.add_get("/qr.png", qr_png_route)
+    if webhook_mode:
+        web_app.router.add_post(WEBHOOK_PATH, telegram_webhook_handler)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+    if webhook_mode:
+        webhook_url = f"{PUBLIC_BASE_URL}{WEBHOOK_PATH}"
+        for attempt in range(1, 4):
+            try:
+                await app.bot.set_webhook(
+                    url=webhook_url,
+                    secret_token=WEBHOOK_SECRET,
+                    allowed_updates=Update.ALL_TYPES,
+                    drop_pending_updates=False,
+                )
+                logger.info(f"Telegram Webhook registered successfully: {webhook_url}")
+                break
+            except Exception as e:
+                logger.warning(f"set_webhook attempt {attempt}/3 failed: {e}")
+                await asyncio.sleep(2 * attempt)
+    else:
+        try:
+            await app.bot.delete_webhook(drop_pending_updates=False)
+        except Exception as e:
+            logger.warning(f"delete_webhook skipped: {e}")
+        await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+        logger.info("Running in Polling mode (set PUBLIC_BASE_URL with https:// to enable Webhook).")
 
     asyncio.create_task(background_preloader())
 
     logger.info(
-        f"Bot & Health Server live on port {PORT} | Active Groups: {sorted(get_active_group_ids())} | VIP: ₹{VIP_PRICE}/{VIP_DAYS}D"
+        f"Bot & Server live on port {PORT} | Mode: {RUNTIME_MODE} | Active Groups: {sorted(get_active_group_ids())} | VIP: ₹{VIP_PRICE}/{VIP_DAYS}D"
     )
-    await asyncio.Event().wait()
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        if not webhook_mode and app.updater:
+            await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
